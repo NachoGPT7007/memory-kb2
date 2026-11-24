@@ -252,6 +252,15 @@ MEM_VAULT=/absolute/path/to/your/vault node vendor/embed/sync-index.mjs
 MEM_VECTOR=0 MEM_RERANK=0 memory-kb2 serve
 ```
 
+**超时与批量**：embedding / rerank 的默认超时是 **15 秒**，批量 `EMBED_API_BATCH` 默认 10 条。
+实测单条 rerank 约 4.3 秒、embedding 批量 10 条常超 5 秒——早期 5 秒超时会导致
+`This operation was aborted`，hybrid 静默降级为纯 BM25（`memory_stats` 会显示「向量化 API 失败」）。
+网络慢时可调小批量：
+
+```bash
+EMBED_API_BATCH=5 memory-kb2 serve
+```
+
 ### 5. 自检
 
 ```bash
@@ -331,6 +340,11 @@ memory-kb2 selfcheck
 ## 与 DSH 的关系
 
 kb2 的检索引擎和 MCP 服务不依赖 DSH，任何支持 MCP stdio 的客户端都可以使用。
+
+> **DSH 用户注意**：DSH 把 MCP 工具归入 paged family，首次使用需显式激活
+> （`tool_activate("mcp:memory_kb2")`）。**MCP 服务重启后（含 watchdog 自动拉起）工具会从 wire 移除，
+> 需要重新激活**。这不是 kb2 的故障，是 DSH 的上下文管理机制。不想依赖 MCP 时，
+> CLI（`memory-kb2 search "..."`）永远可用，且每次读最新索引。
 
 DSH 生态中的 `dsh-armory/packages/dsh-memory-kb2` 是独立集成层，负责宿主装配与会话沉淀等能力；它不改变本仓库的检索内核。**本仓库本身不会监听会话，也不会自动把聊天内容写进 vault。**
 
