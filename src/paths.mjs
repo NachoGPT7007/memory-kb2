@@ -30,16 +30,17 @@ export function resolveVault() {
   const env = process.env.MEM_VAULT
   if (env && env.trim()) return path.resolve(env.trim())
 
+  const generic = path.join(os.homedir(), '.memory-vault')
+  // DSH 宿主的标准落点：只在它已经存在时采用。
+  // 2026-11-24：原实现在「都不存在」时也返回它，等于把 DSH 的目录语义强加给
+  // 非 DSH 用户——换台机器 npm 装完，库默认落在 ~/.dsh/ 里，而那个目录对
+  // Claude Code / Codex 用户毫无意义。兜底改为不依赖任何宿主的通用路径。
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
-  const candidates = [
-    path.join(dshHome, 'memory-vault'),
-    path.join(os.homedir(), '.memory-vault'),
-  ]
-  for (const c of candidates) {
-    try { if (fs.existsSync(c)) return c } catch { /* 探测失败继续下一个 */ }
-  }
-  // 都不存在时返回第一个候选，让调用方在创建时报出可读路径
-  return candidates[0]
+  const dshVault = path.join(dshHome, 'memory-vault')
+  try { if (fs.existsSync(dshVault)) return dshVault } catch { /* 探测失败走兜底 */ }
+
+  // 兜底：通用路径，不存在也返回它，让调用方在创建时报出可读路径
+  return generic
 }
 
 /** 索引目录（vault 下的 .index）。 */

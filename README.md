@@ -225,12 +225,15 @@ BM25 分数没有固定上界，向量相似度与它的分数尺度不同。RRF
 }
 ```
 
-**建议始终显式设置 `MEM_VAULT`。** 当前 CLI 与 MCP 的默认查找顺序并不完全相同：
+**建议始终显式设置 `MEM_VAULT`。** 未设置时各入口走同一套解析顺序（2026-11-24 统一；此前 CLI 与 MCP 的兜底并不相同，属文档与实现同时过期）：
 
-| 入口 | 未设置 `MEM_VAULT` 时 |
+| 顺序 | 命中条件 |
 |---|---|
-| CLI | 使用 `~/.memory-vault` |
-| MCP 服务 | 优先使用已存在的 `$DSH_HOME/memory-vault`，否则使用 `~/.memory-vault` |
+| 1 | 显式 `MEM_VAULT` |
+| 2 | `$DSH_HOME/memory-vault` **已经存在**（DSH 用户可零配置） |
+| 3 | `~/.memory-vault` 兜底，不存在也返回它，让报错可读 |
+
+非 DSH 用户不设 `MEM_VAULT` 时落在 `~/.memory-vault`，不会被写进 `~/.dsh/`。设备刚装好、连 `~/.memory-vault` 都没有时，先建目录再 `index`。两侧实现（核心包与 DSH 插件）是否仍然一致，用 `DSH_MEMORY_KB2_DIR=<插件目录> node scripts/verify-vault-paths.mjs` 复验。
 
 一个进程只绑定一个库。需要多个库时，启动多个 MCP 实例，分别设置不同的 `MEM_VAULT`。
 
