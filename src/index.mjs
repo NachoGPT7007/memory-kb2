@@ -835,7 +835,7 @@ export function hybridQuery(q, { limit = 5, qvec = null, k = 60, weights = null,
   //    让展示层能区分「仅标题匹配」与「内容真命中」。
   // 2) atomText 必须继续排除 title：它给的是「卡内代表内容」，若取到标题就等于
   //    什么都没说，会让「仅标题匹配」的提示退化成标题复读。
-  const allAtomRows = db.prepare('SELECT id, card_id, text, nature FROM atoms').all()
+  const allAtomRows = db.prepare('SELECT id, card_id, text, nature, fact_key FROM atoms').all()
   const atomText = new Map(allAtomRows.filter((r) => r.nature !== 'title').map((r) => [r.card_id, r.text]))
   const atomInfo = new Map(allAtomRows.map((r) => [r.id, { text: r.text, nature: r.nature }]))
   // 2026-11-21：把「一张卡的全部实质原子」也取出来。
@@ -848,7 +848,7 @@ export function hybridQuery(q, { limit = 5, qvec = null, k = 60, weights = null,
   for (const r of allAtomRows) {
     if (r.nature === 'title') continue
     if (!cardAtoms.has(r.card_id)) cardAtoms.set(r.card_id, [])
-    cardAtoms.get(r.card_id).push({ text: r.text, nature: r.nature })
+    cardAtoms.get(r.card_id).push({ text: r.text, nature: r.nature, fact_key: r.fact_key || null })
   }
   for (const list of cardAtoms.values()) {
     list.sort((a, b) => (CLAIM_ORDER[a.nature] || 9) - (CLAIM_ORDER[b.nature] || 9))
