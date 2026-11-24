@@ -23,6 +23,7 @@ import * as api from './embed-api.mjs'
 import { resolveVault, resolveDbPath } from './paths.mjs'
 import { WEAK_COS } from './constants.mjs'
 import { contentSignature, sigEquals, readSig } from './freshness.mjs'
+import { findSlotConflicts } from './slot-conflict.mjs'
 
 // ---- 抽取式改写（别名扩展，确定性，零生成）--------------------------------
 // 只作用于词法路：hybridQuery 的 bm25Query 参数把改写限制在 BM25，向量路仍用原 query
@@ -758,10 +759,22 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     // 卡片元数据（mtime / status）：Agent 要判断「这张是不是我要的那张、还作不作数」，
     // 只给标题和一行片段不够。一次 SQL 批量取，不增加往返、不改排序。
     const cardMeta = new Map()
+    let slotConflicts = new Map()
     try {
       const dbm = new DatabaseSync(DB, { readOnly: true })
       const phm = out.map(() => '?').join(',')
       for (const r of dbm.prepare(`SELECT path, mtime, COALESCE(status,'') AS status FROM cards WHERE path IN (${phm})`).all(...out.map((h) => h.path))) cardMeta.set(r.path, r)
+      // 同槽位冲突提示（2026-11-24）：某条原子带 fact_key 时，查同一槽位有没有
+      // 「来自别的卡、mtime 更新、文本不同」的表述。只提示，不改排序/索引/卡片。
+      // 判定逻辑与措辞理由见 src/slot-conflict.mjs 顶部注释。
+      const entries = []
+      out.forEach((h, i) => {
+        const cur = cardMeta.get(h.path)
+        ;(h.cardAtoms || []).filter((a) => a.nature !== 'body').slice(0, 6).forEach((a, j) => {
+          if (a.fact_key) entries.push({ i, j, key: a.fact_key, text: a.text, path: h.path, mtime: cur?.mtime })
+        })
+      })
+      slotConflicts = findSlotConflicts(dbm, entries)
       dbm.close()
     } catch { /* 元数据取不到不影响检索结果 */ }
     const lines = out.map((h, i) => {
@@ -785,7 +798,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const show = (claimHits.length ? claimHits : bodyHits).slice(0, 2)
       let hitLine
       if (chain.length > 1) {
-        hitLine = '\n依据（判断链）：' + chain.map((a) => `\n  · [${NATURE_TAG[a.nature] || a.nature}] ${String(a.text).slice(0, 150)}`).join('')
+        hitLine = '\n依据（判断链）：' + chain.map((a, j) => {
+          const sc = slotConflicts.get(`${i}:${j}`)
+          const note = sc ? ` ｜ ⚠ 同槽位另有更新表述：${sc.path}（${sc.date}）` : ''
+          return `\n  · [${NATURE_TAG[a.nature] || a.nature}] ${String(a.text).slice(0, 150)}${note}`
+        }).join('')
       } else if (show.length) {
         hitLine = `\n依据：${show.map((t) => t.slice(0, 180)).join(' ／ ')}`
       } else if (titleOnly) {
@@ -831,6 +848,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const notes = [
       weakMatch != null ? `弱匹配：最相近的卡语义相似度只有 ${weakMatch.toFixed(3)}（本库正常查询 ≥0.70），库里可能没有真正相关的内容，以下结果仅供排除` : '',
       fresh.stale ? `索引落后 ${Math.round(fresh.lagMs / 60000)} 分钟、已触发后台同步，新内容可能还查不到` : '',
+      slotConflicts.size ? `有 ${slotConflicts.size} 条原子存在同槽位更新表述（带 ⚠）：同一事实后来被别的卡改写过，判断前先读括号里那张，以较新的为准` : '',
       lastNote,
       archivedHint,
     ].filter(Boolean)
