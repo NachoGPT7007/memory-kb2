@@ -91,7 +91,7 @@ function normalize(v) {
   return out
 }
 
-async function post(url, body, { timeoutMs = 5_000, retries = 1 } = {}) {
+async function post(url, body, { timeoutMs = 15_000, retries = 1 } = {}) {
   const key = apiKey()
   if (!key) throw new ApiError('缺少 ALI_API_KEY（环境变量或 .credentials.yaml 均未找到）', 0)
 
@@ -148,7 +148,7 @@ async function post(url, body, { timeoutMs = 5_000, retries = 1 } = {}) {
  * 批量向量化。返回与输入等长的数组，顺序严格对应。
  * 内部先按唯一文本去重再编码，节省 token；返回条数与送出条数必须相等，否则报错。
  */
-export async function embed(texts, { timeoutMs = 5_000, retries = 0 } = {}) {
+export async function embed(texts, { timeoutMs = 15_000, retries = 0 } = {}) {
   const arr = texts.map((t) => String(t ?? ''))
   if (!arr.length) return []
   const uniq = [...new Set(arr)]
@@ -184,7 +184,7 @@ export async function embedOne(text, opts) {
  * 批量重排：一次请求传完全部候选，返回按分数降序的 [{index, score}]。
  * index 对应传入 documents 的下标。
  */
-export async function rerank(query, documents, { topN, timeoutMs = 5_000, retries = 0, withUsage = false } = {}) {
+export async function rerank(query, documents, { topN, timeoutMs = 15_000, retries = 0, withUsage = false } = {}) {
   const docs = documents.map((d) => String(d ?? ''))
   if (!docs.length) return withUsage ? { results: [], usage: null } : []
   const json = await post(`${BASE}/api/v1/services/rerank/text-rerank/text-rerank`, {
