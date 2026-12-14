@@ -13,9 +13,10 @@
  *   memory-kb2 serve                      MCP stdio 服务（等同 src/server.mjs）
  */
 import { spawnSync } from 'node:child_process'
-import { dirname, join } from 'node:path'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { resolveVault } from '../src/paths.mjs'
+import { resolveVault, resolveDbPath } from '../src/paths.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(HERE)
@@ -24,6 +25,24 @@ const cmd = argv[0] ?? 'help'
 
 async function main() {
   switch (cmd) {
+    case 'init': {
+      if (argv.length !== 2 || !argv[1].trim() || argv[1].startsWith('-')) {
+        throw new Error('用法：memory-kb2 init <新目录>')
+      }
+      const vault = resolve(argv[1])
+      // 不覆盖已有目录，不对用户的默认 vault 或外部索引做隐式写入。
+      await mkdir(vault, { mode: 0o700 })
+      await mkdir(join(vault, '03-Knowledge'))
+      await writeFile(join(vault, '.gitignore'), '.index/\n', { flag: 'wx' })
+      const card = ['---', 'title: 工程卡修改后如何刷新检索', 'status: approved',
+        'scope: [project:kb2]', '---', '', '## 结论', '',
+        '在同一个终端设置 MEM_VAULT 指向本库，修改 Markdown 卡片后运行 memory-kb2 index 增量同步。', '',
+        '## 验证', '', '用 memory-kb2 search "增量同步" 找到这张卡，再用 memory-kb2 stats 检查卡片数。', '']
+      await writeFile(join(vault, '03-Knowledge', 'first-card.md'), card.join('\n'), { flag: 'wx' })
+      console.log('已创建示例工程库 ' + vault + '\n请设置 MEM_VAULT 指向该目录，再运行 memory-kb2 index。')
+      return
+    }
+
     case 'index': {
       const mod = await import(join(ROOT, 'src/index.mjs'))
       // 默认增量（只处理新增/修改/删除的卡）；--full 强制全量重建。
@@ -35,7 +54,7 @@ async function main() {
         console.log(`索引已同步：新增 ${r.added} / 更新 ${r.updated} / 删除 ${r.deleted} / 跳过 ${r.skipped}（${r.ms} ms）`)
         console.log(`总计：${r.nCards} 卡 / ${r.nAtoms} 原子 / ${r.nPost} 倒排项，avgdl=${r.avg.toFixed(1)}`)
       }
-      console.log(`位置：${join(resolveVault(), '.index', 'memory.sqlite')}（可随时删除重建）`)
+      console.log(`位置：${resolveDbPath()}（可随时删除重建）`)
       return
     }
 
@@ -48,7 +67,8 @@ async function main() {
       const { hybridQuery } = await import(join(ROOT, 'src/index.mjs'))
       // 与 MCP 服务同一条链路：两路召回 + RRF + 去重；没有查询向量时自动退回 BM25
       const limit = Number(process.env.MEM_CLI_LIMIT ?? 5)
-      const { mode, ranked } = hybridQuery(q, { limit })
+      const titleW = Number(process.env.MEM_TITLE_W) || undefined
+      const { mode, ranked } = hybridQuery(q, { limit, titleW })
       if (!ranked.length) {
         console.log(`「${q}」无命中`)
         return
@@ -56,7 +76,8 @@ async function main() {
       console.log(`模式 ${mode} · ${ranked.length} 条\n`)
       ranked.forEach((r, i) => {
         const title = String(r.title ?? '').slice(0, 50)
-        const body = String(r.text ?? '').slice(0, 90).replace(/\s+/g, ' ')
+        const match = r.hitAtoms?.find(a => a.nature !== 'title')
+        const body = String(match?.text ?? r.text ?? '').slice(0, 90).replace(/\s+/g, ' ')
         console.log(`${String(i + 1).padStart(2)}. ${title}   [${(r.score ?? 0).toFixed(4)}]`)
         if (body) console.log(`    ${body}`)
       })
@@ -92,7 +113,8 @@ async function main() {
       console.log(`memory-kb2 —— 本地知识库检索
 
 用法：
-  memory-kb2 index [--sync]             建索引（默认全量重建；--sync 增量，只处理变更）
+  memory-kb2 init <新目录>              新建独立知识库与首张工程卡
+  memory-kb2 index [--full]             默认增量同步，--full 全量重建
   memory-kb2 search "查询内容"            命令行检索
   memory-kb2 stats                      库规模与索引状态
   memory-kb2 selfcheck [--serve]        本体体检（--serve 含 MCP 往返，只对副本用）

@@ -106,6 +106,17 @@ for (let i = 0; i < 10; i++) {
   expect('负例4 归档卡不标', Boolean(out.get('0:0')), false)
 }
 
+{
+  const other = addCard('other.md', T0 + DAY)
+  addAtom(other, '另一范围的更新', 'scope-test')
+  db.prepare('UPDATE cards SET scope=? WHERE id=?').run('domain:codegen', other)
+  const current = [{ i: 0, j: 0, key: 'scope-test', text: '旧记录', path: 'current.md', mtime: T0 }]
+  expect('范围外不提示', findSlotConflicts(db, current, ['domain:code']).size, 0)
+  expect('范围内可以提示', findSlotConflicts(db, current, ['domain:codegen']).size, 1)
+  db.prepare('UPDATE atoms SET active=0 WHERE card_id=?').run(other)
+  expect('停用原子不提示', findSlotConflicts(db, current).size, 0)
+}
+
 db.close()
 fs.rmSync(tmp, { recursive: true, force: true })
 

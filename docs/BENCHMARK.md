@@ -1,5 +1,7 @@
 # Benchmark
 
+**可直接复测的基准**见[个人工程库](./PERSONAL.md)。运行 `npm run bench:personal` 即可从空目录复现 72 道合成题。下文保留历史语料与方法记录，样本及指标口径各有不同。
+
 所有数字来自本项目的实测脚本与人工标注题集，不是估计值。实验过程见 [DEBUG-LOG.md](./DEBUG-LOG.md)。
 
 ---

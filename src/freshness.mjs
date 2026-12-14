@@ -23,7 +23,7 @@ export function sigPath(vault) {
   return path.join(vault, '.index', '.content-sig')
 }
 
-const SKIP_DIRS = new Set(['.git', '.index', 'node_modules'])
+const SKIP_DIRS = new Set(['.git', '.index', 'node_modules', '.backup'])
 
 /**
  * 算 vault 的内容签名。

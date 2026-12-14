@@ -26,6 +26,8 @@ const check = (name, ok, detail = '') => {
 
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'kb2-smoke-'))
 process.env.MEM_VAULT = tmp
+delete process.env.MEM_INDEX
+delete process.env.MEM_INDEX_DIR
 
 try {
   // ---- 1. 路径真源 ----
@@ -115,6 +117,35 @@ try {
   check('索引卡数 = 磁盘卡数', nCards === 1, `索引 ${nCards}`)
   check('无孤立原子', nOrphanAtom === 0, String(nOrphanAtom))
   check('无孤立倒排项', nOrphanPost === 0, String(nOrphanPost))
+
+  // 过滤应在向量截断前完成。前 200 个候选都在范围外，唯一有效候选排最后。
+  for (const [id, scope, active] of [
+    ['target', 'other, domain:code', true],
+    ['prefix', 'domain:codegen', true],
+    ['stale', 'domain:code', false],
+  ]) {
+    await fs.writeFile(path.join(dir, id + '.md'), [
+      '---', 'title: ' + id, 'scope: [' + scope + ']', 'status: approved', 'atoms:',
+      '  - id: ' + id, '    text: needle', '    active: ' + active, '---', '',
+    ].join('\n'))
+  }
+  await idx.sync()
+  const opts = { scope: ['domain:code'] }
+  const exact = idx.query('needle', opts).ranked
+  check('scope 按完整标签匹配', exact.length === 1 && exact[0].title === 'target')
+  check('scope 不解释通配符', idx.query('needle', { scope: ['domain:%'] }).ranked.length === 0)
+  check('多个 scope 取并集', idx.query('needle', { scope: ['other', 'domain:codegen'] }).ranked.length === 2)
+  const ids = [...Array.from({ length: 200 }, (_, i) => 'missing' + i), 'prefix', 'stale', 'target']
+  const scores = new Float32Array(ids.length).fill(1)
+  scores[ids.length - 1] = 0.5
+  await fs.writeFile(path.join(tmp, '.index', 'vectors.json'), JSON.stringify({ dim: 1, count: ids.length, ids }))
+  await fs.writeFile(path.join(tmp, '.index', 'vectors.f32'), scores)
+  const dense = idx.hybridQuery('absent', { ...opts, qvec: [1] }).ranked
+  check('向量先过滤再截断，默认排除失效原子', dense.length === 1 && dense[0].title === 'target')
+  check('候选仅有向量命中时仍返回依据', dense[0]?.hitAtoms[0]?.text === 'needle')
+  check('查历史可以取回失效原子', idx.hybridQuery('absent', { ...opts, qvec: [1], includeDeleted: true })
+    .ranked.some((hit) => hit.title === 'stale'))
+  check('未命中时返回空列表', idx.hybridQuery('absent').ranked.length === 0)
 } catch (error) {
   console.error('\n冒烟测试异常：', error)
   results.push({ name: '未捕获异常', ok: false, detail: String(error?.message || error) })

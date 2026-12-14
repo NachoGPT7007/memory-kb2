@@ -23,6 +23,7 @@ import * as api from './embed-api.mjs'
 import { resolveVault, resolveDbPath } from './paths.mjs'
 import { WEAK_COS } from './constants.mjs'
 import { contentSignature, sigEquals, readSig } from './freshness.mjs'
+import { scopeFilter } from './scope.mjs'
 import { findSlotConflicts } from './slot-conflict.mjs'
 
 // ---- 抽取式改写（别名扩展，确定性，零生成）--------------------------------
@@ -587,7 +588,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       let inBlock = false
       let touched = false
       for (let i = 0; i < lines.length; i++) {
-        if (/^\s+- id:\s*/.test(lines[i])) inBlock = lines[i].includes(id)
+        if (/^\s+- id:\s*/.test(lines[i])) inBlock = lines[i].replace(/^\s+- id:\s*/, '').trim() === id
         if (inBlock && /^\s+active:\s*true\s*$/.test(lines[i])) { lines[i] = lines[i].replace('true', 'false'); touched = true; break }
       }
       if (!touched) return { content: [{ type: 'text', text: `（没找到可关闭的原子：${id}）` }], isError: true }
@@ -646,7 +647,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       idxVersion = d.prepare("SELECT v FROM meta WHERE k='built_at'").get()?.v || ''
       d.close()
     } catch { /* 旧索引没有 meta 表时退化为「不缓存版本」 */ }
-    const rcacheKey = [q, (scope || []).join(','), limit, useRerank ? 1 : 0, includeDeleted ? 1 : 0, idxVersion].join('\u0001')
+    const rcacheKey = [q, JSON.stringify(scope || []), limit, fetchN, useRerank ? 1 : 0, includeDeleted ? 1 : 0, idxVersion].join('\u0001')
     if (RCACHE_ON) {
       const hit = resultCache.get(rcacheKey)
       if (hit && Date.now() - hit.at < RCACHE_TTL_MS) {
@@ -774,7 +775,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           if (a.fact_key) entries.push({ i, j, key: a.fact_key, text: a.text, path: h.path, mtime: cur?.mtime })
         })
       })
-      slotConflicts = findSlotConflicts(dbm, entries)
+      slotConflicts = findSlotConflicts(dbm, entries, scope)
       dbm.close()
     } catch { /* 元数据取不到不影响检索结果 */ }
     const lines = out.map((h, i) => {
@@ -784,7 +785,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       // 查询词命中标题时，「结论」行就是把标题重复一遍，没有任何可作依据的内容。
       // 检索结果要能被当作「辅助定位的依据」，标题命中只能说明「标题里出现过这个词」，
       // 必须让位给实质判断（fact/boundary/plan/state/preference）。
-      const hits = h.hitAtoms || []
+      // 纯 BM25 直接返回命中原子，混合检索才带 hitAtoms。
+      const hits = h.hitAtoms ?? (h.nature ? [{ nature: h.nature, text: h.text }] : [])
       const bodyHits = hits.filter((a) => a.nature === 'body').map((a) => a.text)
       const CLAIM_NATURES = new Set(['fact', 'boundary', 'plan', 'state', 'preference'])
       const claimHits = hits.filter((a) => CLAIM_NATURES.has(a.nature)).map((a) => a.text)
@@ -808,7 +810,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       } else if (titleOnly) {
         // 只有标题命中：标题里有这个词不代表内容相关。明确标注，并给一段卡内代表内容
         // 供判断「值不值得读全文」，但必须说清它不是命中片段——否则会被当成依据误用。
-        const fallback = String(h.text || '').slice(0, 140)
+        const fallback = h.nature === 'title' ? '' : String(h.text || '').slice(0, 140)
         hitLine = fallback
           ? `\n依据：（仅标题匹配，以下为卡内代表内容、非命中片段，确认请用 memory_get）${fallback}`
           : `\n依据：（仅标题匹配，无实质判断可引用——需确认请用 memory_get 读全文）`
@@ -830,8 +832,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         // 用同一条查询再取一次「含归档」的融合结果：不看名额满不满，看归档卡是否本该进前 limit。
         // 分数同尺度（同一个 RRF），所以「本该上榜却被隐藏」这件事可以判定，不会对无关查询乱报。
         const probe = qvec
-          ? idx.hybridQuery(q, { limit: poolSize, qvec, titleW, includeDeleted: true }).ranked
-          : idx.query(q, { limit: poolSize, includeDeleted: true, titleW }).ranked
+          ? idx.hybridQuery(q, { limit: poolSize, qvec, titleW, includeDeleted: true, scope, bm25Query: bmQ }).ranked
+          : idx.query(bmQ, { limit: poolSize, includeDeleted: true, titleW, scope }).ranked
         const topPaths = probe.slice(0, limit).map((h) => h.path).filter(Boolean)
         if (topPaths.length) {
           const db2 = new DatabaseSync(DB, { readOnly: true })
@@ -860,9 +862,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (topDir) {
         const got = new Set(out.map((h) => h.path))
         const dbn = new DatabaseSync(DB, { readOnly: true })
+        const { clause, args } = scopeFilter(dbn, scope)
         const rows = dbn.prepare(
-          "SELECT title, path FROM cards WHERE path LIKE ? AND COALESCE(status,'') != 'deleted' ORDER BY mtime DESC LIMIT 12",
-        ).all(topDir + '/%')
+          `SELECT title, path FROM cards c WHERE instr(path, ?) = 1 AND COALESCE(status,'') != 'deleted'${clause} ORDER BY mtime DESC LIMIT 12`,
+        ).all(topDir + '/', ...args)
         dbn.close()
         const extra = rows.filter((r) => !got.has(r.path)).slice(0, 3)
         // 必须带 path：只给标题的话，Agent 要读全文就只能猜路径（实测猜错即断链），

@@ -1,3 +1,5 @@
+import { scopeFilter } from './scope.mjs'
+
 // 同槽位（fact_key）冲突提示（2026-11-24）。
 //
 // 要解决的问题：LLM 拿到一张 2026-11-20 的卡，看到「端口是 7999」就当作依据，
@@ -20,19 +22,20 @@ const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim()
  *   待检查的原子；只有带 key 的会被查。i/j 是调用方的定位序号，原样回传。
  * @returns {Map<string, { path: string, date: string, text: string }>} 键为 `${i}:${j}`
  */
-export function findSlotConflicts(db, entries) {
+export function findSlotConflicts(db, entries, scope = null) {
   const out = new Map()
   const wanted = (entries || []).filter((e) => e && e.key && e.path)
   if (!wanted.length) return out
 
   const keys = [...new Set(wanted.map((e) => e.key))]
   const ph = keys.map(() => '?').join(',')
+  const { clause, args } = scopeFilter(db, scope)
   const rows = db.prepare(`
     SELECT a.fact_key, a.text, c.path, c.mtime
     FROM atoms a JOIN cards c ON c.id = a.card_id
-    WHERE a.fact_key IN (${ph}) AND COALESCE(c.status, '') != 'deleted'
+    WHERE a.fact_key IN (${ph}) AND a.active = 1 AND COALESCE(c.status, '') != 'deleted'${clause}
     ORDER BY c.mtime DESC
-  `).all(...keys)
+  `).all(...keys, ...args)
 
   const byKey = new Map()
   for (const r of rows) {

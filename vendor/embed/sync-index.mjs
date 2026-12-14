@@ -1,9 +1,4 @@
-// 增量同步：vault 新增/修改的卡 → SQLite 索引重建 + 只编码新增原子的向量
-//
-// 为什么 SQLite 全量重建而向量增量：
-//   索引重建只要 2–3 秒（4379 条），写增量 diff 的代码复杂度和风险都更高；
-//   向量编码才是贵的（模型加载 + 每条 5ms），所以只补缺失的部分。
-//
+// SQLite 默认为增量同步，--full 重建。向量按原子 id 补缺和回收。
 // 用法：
 //   node sync-index.mjs           # 同步一次
 //   node sync-index.mjs --check   # 只看差多少，不动
@@ -33,34 +28,8 @@ const MODEL = EMBED_MODEL   // 唯一真源：src/constants.mjs
 process.env.EMBED_API_MODEL = MODEL
 const CHECK = process.argv.includes('--check')
 
-// 0) 快速短路：vault 里的 md 自上次同步以来没有变化，直接退出
+// 删卡不会抬高最新修改时间，向量数相同也不代表 id 相同。交由 sync 逐卡判定。
 const STAMP = resolveStampPath(VAULT)
-let lastMs = 0
-try { lastMs = Number(readFileSync(STAMP, 'utf8')) || 0 } catch {}
-if (lastMs && !process.argv.includes('--force')) {
-  let newest = 0
-  async function scan(dir) {
-    for (const e of await fs.readdir(dir, { withFileTypes: true })) {
-      const p = path.join(dir, e.name)
-      if (e.isDirectory()) { if (!['.git', '.index', 'node_modules'].includes(e.name)) await scan(p) }
-      else if (e.name.endsWith('.md')) { const st = await fs.stat(p); if (st.mtimeMs > newest) newest = st.mtimeMs }
-    }
-  }
-  await scan(VAULT)
-  if (newest <= lastMs) {
-    // 2026-11-20 修：原来只看卡片 mtime，导致「卡没变但向量缺了」时永远跳过，
-    // 新沉淀的卡会一直没向量（实测漏了 25 个原子）。短路条件必须同时确认向量齐。
-    let vectorGap = 0
-    try {
-      const nAtoms = new DatabaseSync(DB, { readOnly: true }).prepare('SELECT COUNT(*) c FROM atoms').get().c
-      const meta = JSON.parse(readFileSync(VJ, 'utf8'))
-      vectorGap = Math.max(0, nAtoms - (meta.count || 0))
-    } catch { vectorGap = -1 }
-    if (vectorGap === 0) { console.log(`[0/3] 无变化且向量齐全（最后修改 ${new Date(newest).toISOString().slice(0, 16)}），跳过`); process.exit(0) }
-    if (vectorGap > 0) console.log(`[0/3] 卡片未变，但缺 ${vectorGap} 条向量，继续补编码`)
-    else console.log('[0/3] 无法确认向量状态，继续全量检查')
-  }
-}
 
 // 0.5) 补抽原子 —— 自动沉淀写的是 v1 卡（没有 atoms），不补的话新卡只有标题能搜到。
 //      迁移脚本是幂等的（已有 v2 的卡跳过），所以每次跑都安全。
@@ -68,7 +37,7 @@ if (lastMs && !process.argv.includes('--force')) {
 //      （existsSync as fsSync 后又写 fsSync.existsSync），两者都被 catch 吞成
 //      「补抽失败，跳过」。现在按「缺脚本」与「执行失败」两种情况分别报出，
 //      并统计有多少张卡因此没有原子——不再静默。
-{
+if (!CHECK) {
   const MIG = process.env.MEM_MIGRATE_SCRIPT || path.join(ROOT, 'scripts', 'memory-migrate-v2.mjs')
   if (!existsSync(MIG)) {
     console.log(`[0.5/3] 跳过补抽：迁移脚本不存在 ${MIG}`)
@@ -88,23 +57,27 @@ if (lastMs && !process.argv.includes('--force')) {
 // 1) 同步 SQLite 索引
 // 2026-11-20 重构：默认走增量 sync（只处理新增/修改/删除的卡），
 // 不再每次 fs.rm 删库重建。实测 508 卡时：全量约 1000ms，增量约 50ms。
-// 需要强制全量时用 --full 或 --force。
+// 需要强制全量时用 --full。
 // --check 只报告差异，不得改数据。
 const FULL = process.argv.includes('--full')
-let out = ''
 if (CHECK) {
   console.log('[1/3] （--check：跳过同步）')
+  if (!existsSync(DB)) {
+    console.log('尚无 SQLite 索引，无法比较向量差异（未改动）')
+    process.exit(0)
+  }
 } else {
   // 同进程内调用，不再 fork 子进程——避免「子进程用不同默认路径」那类错配。
   // 路径真源已经是同一个 src/paths.mjs。
-  const idx = await import(path.join(ROOT, 'src', 'index.mjs'))
-  // 注意：--force 只用于「跳过第 0 步的快速短路」，不传给 sync()。
-  // 传给 sync() 会让每张卡都删了重建（实测 508 卡 8810ms，比全量还慢）。
-  // 真正要全量重建时用 --full。
+  const idx = await import('../../src/index.mjs')
   const r = FULL ? await idx.build() : await idx.sync()
   const mode = FULL ? '全量重建' : (r.fullBuild ? '首次全量' : '增量')
-  console.log(`[1/3] ${mode}：卡 ${r.nCards ?? r.nCards} / 原子 ${r.nAtoms} / 倒排 ${r.nPost}（${(r.ms ?? 0)} ms）`)
-  out = ''
+  console.log(`[1/3] ${mode}：卡 ${r.nCards} / 原子 ${r.nAtoms} / 倒排 ${r.nPost}（${(r.ms ?? 0)} ms）`)
+}
+
+if (!CHECK && process.env.MEM_VECTOR === '0') {
+  console.log('MEM_VECTOR=0，仅同步 SQLite 索引')
+  process.exit(0)
 }
 
 // 2) 找出没有向量的原子

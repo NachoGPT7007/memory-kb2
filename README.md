@@ -2,7 +2,9 @@
 
 把本地 Markdown 卡片变成可探索、可检索、可维护的 Agent 知识库。核心检索采用 BM25 倒排、可选语义向量与 RRF 融合，通过 MCP 或 CLI 使用，不绑定某个 AI 客户端。
 
-**面向 Agent 的知识库，不是陪伴型聊天记忆。** 它保存的是「这个项目为什么这样决定」「哪个结论已经失效」「那次故障怎样修复」，而不是把整段聊天记录重新塞回上下文。
+**从一张工程卡开始。** 记录一次修复的原因、验证方法和适用项目。下次用错误码或自然语言定位原卡，结论变化后再修正。只需 Markdown 和本地索引即可起步。
+
+[从零建库和复测](./docs/PERSONAL.md) · [公开合成题集](./bench/personal-engineering.json) · [参数实验](./docs/TUNING.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A5%2022-brightgreen.svg)](./package.json)
@@ -43,13 +45,13 @@ kb2 将记忆分成两层：
 - **可分步探索**：搜索结果带路径、更新日期、异常状态、命中结论和同目录下一跳提示；Agent 可以自行继续 `map → search → get`，不需要服务端内部再调用一个 LLM。
 - **弱匹配提示**：向量可用时，以查询与全库原子的最大余弦相似度识别低相关内容；只提示，不伪造「绝对无结果」，也不改变排序。
 - **读取反馈**：`memory_get` 的真实读取记录会给后续检索一个默认很弱的对数加成；`MEM_FEEDBACK_BOOST=0` 可关闭。
-- **索引新鲜度检查**：检索前检查卡片 mtime 与同步标记，发现落后时后台触发同步，不阻塞当前查询。
+- **索引新鲜度检查**：检索时定期比较卡片数量、最大修改时间与总字节数，发现落后时后台触发同步，不阻塞当前查询。
 
 ### 运行与维护
 
 - **零必需外部检索服务**：BM25 使用 Node.js 内置 `node:sqlite`；没有模型凭据时可走 BM25-only。
 - **两级缓存**：查询向量 LRU/TTL 缓存 + 带索引版本的结果缓存；重建索引后旧结果自然失效。
-- **同步策略分工**：SQLite 全量重建，向量只补缺失原子；模型变化时重新编码，避免不同模型向量错位拼接。
+- **同步策略分工**：SQLite 默认增量同步，`--full` 强制全量重建，向量按原子 ID 补缺与回收；模型变化时重新编码，避免不同模型向量错位拼接。
 - **可检查而非凭感觉**：`selfcheck` 检查索引完整性、归档规模、候选池不变量、延迟构成，并可在副本上跑服务层评测。
 - **部署边界简单**：一个 MCP 进程绑定一个 vault；多库通过多个实例隔离。
 
@@ -170,7 +172,7 @@ flowchart TB
 要求 **Node.js ≥ 22**，因为索引层使用内置 `node:sqlite`。
 
 ```bash
-npm install -g memory-kb2    # 当前 latest 为 0.4.3，CLI bin 已实测可运行
+npm install -g memory-kb2    # 已发布版本的功能以对应版本为准
 ```
 
 从仓库运行：
@@ -183,15 +185,19 @@ npm install
 
 ### 2. 准备 vault
 
-`MEM_VAULT` 指向存放 Markdown 卡片的目录。没有卡片时，检索引擎只能返回空库结果，不会替你生成知识。
+以下示例使用当前源码，建议 Node.js 24。`init` 只创建新目录，已有卡库请跳过这一步。独立使用无需 DSH 或模型服务。
 
 ```bash
-mkdir -p ~/notes
-export MEM_VAULT="$HOME/notes"
-memory-kb2 index
-memory-kb2 stats
-memory-kb2 search "某个结论"
+export MEM_VAULT="$HOME/my-engineering-notes"
+unset MEM_INDEX MEM_INDEX_DIR
+export MEM_VECTOR=0 MEM_RERANK=0
+node bin/memory-kb2.mjs init "$MEM_VAULT"
+node bin/memory-kb2.mjs index
+node bin/memory-kb2.mjs stats
+node bin/memory-kb2.mjs search "增量同步"
 ```
+
+预期命中「工程卡修改后如何刷新检索」。`index` 默认增量，`index --full` 强制全量。要用端口号搜索或保存短结论，见[工程卡模板与可选配置](./docs/PERSONAL.md)。
 
 一张最小卡片可以这样写：
 
@@ -292,7 +298,9 @@ memory-kb2 selfcheck
 | `MEM_TITLE_W` | 覆盖标题权重；服务层默认统一使用 3.0 |
 | `MEM_POOL` / `MEM_POOL_MIN` / `MEM_POOL_MAX` | 固定候选池，或调整自适应上下限 |
 | `MEM_BODY_SECTIONS` | 注入答案型小节标题词表，适配法学等非工程语料 |
-| `MEM_BODY_MAX` | 调整正文原子长度上限，默认 400 |
+| `MEM_BODY_MIN` / `MEM_BODY_MAX` | 常规正文原子最短和最长字符数，默认 30 与 400 |
+| `MEM_TOKENIZER` | 默认 `regex`，`engineering` 额外保留独立 3–5 位数字，去掉 ASCII 词末句点 |
+| `MEM_BM25F` | 设 `1` 分字段计分，默认关。请先用目标库评测 |
 | `MEM_STRIP_WIKILINKS` | 默认剥离 `[[wikilink]]` 括号、保留锚文本；设 `0` 关闭 |
 | `MEM_ALIAS` | 设 `1` 开启确定性别名扩展；默认关，只作用 BM25 路 |
 | `MEM_QVEC_CACHE` / `MEM_RESULT_CACHE` | 分别关闭查询向量缓存 / 结果缓存：设为 `0` |
@@ -304,6 +312,10 @@ memory-kb2 selfcheck
 ---
 
 ## Measured
+
+在源码目录执行 `npm run bench:personal` 可离线复测 30 张合成卡。60 道有答案题中，MCP 默认配置关闭向量和重排后首条命中 38 道，工程分词配 BM25F 命中 50 道。12 道无答案题中两组各有 8 道返回候选。详见[完整口径与局限](./docs/PERSONAL.md)。
+
+### 历史实验
 
 以下数字是特定语料、特定配置下的历史实测，不是对任意 vault 的保证。不同基准的指标与任务口径不能直接横向换算。
 
@@ -374,7 +386,7 @@ DSH 生态中的 `dsh-armory/packages/dsh-memory-kb2` 是独立集成层，负�
 - 显式 scope、可选别名扩展、法学正文词表注入
 - 查询向量缓存、索引版本感知的结果缓存
 - 弱匹配提示、同目录下一跳、真实读取反馈弱加成
-- SQLite 全量重建 + 向量增量同步
+- SQLite 增量同步与事务内重建，向量按需同步
 - `kind: code` 整卡入库与统一 CLI
 
 ### 仍需证据或实现
@@ -407,7 +419,7 @@ memory-kb2/
 │   └── selfcheck.mjs           索引、候选池、延迟与服务层检查
 ├── vendor/embed/
 │   └── sync-index.mjs          SQLite 重建与缺失向量同步
-├── bench/                      评测方法；私有数据不发布
+├── bench/                      公开合成题集和评测方法，私有数据不发布
 ├── examples/minimal-vault/     最小卡片示例
 └── docs/                       机制、调参、基准、实验史与交接记录
 ```

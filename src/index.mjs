@@ -22,12 +22,13 @@
  *   node scripts/memory-index.mjs --query "手机连不上电脑" --limit 5
  *   node scripts/memory-index.mjs --stats
  */
+import { scopeFilter } from './scope.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { promises as fs, readFileSync, statSync, existsSync as fsSyncExists } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
-import { resolveVault, resolveDbPath, resolveStampPath } from './paths.mjs'
+import { resolveVault, resolveDbPath, resolveStampPath, resolveIndexDir } from './paths.mjs'
 import { EMBED_MODEL, EMBED_DIM } from './constants.mjs'
 import { contentSignature, writeSig, readSig } from './freshness.mjs'
 
@@ -75,7 +76,8 @@ const BODY_SECTIONS_RAW = (process.env.MEM_BODY_SECTIONS || '').trim()
 const BODY_SECTIONS = BODY_SECTIONS_RAW
   ? new RegExp(`^(${BODY_SECTIONS_RAW.split(/[,，]/).map((x) => x.trim()).filter(Boolean).join('|')})`)
   : /^(排障|要点|结论|教训|根因|现象|原因|解决|修复|验证|注意|背景|方案|对比|步骤)/
-const BODY_MIN = 30
+const bodyMin = Number(process.env.MEM_BODY_MIN)
+const BODY_MIN = Number.isSafeInteger(bodyMin) && bodyMin > 0 ? bodyMin : 30
 const BODY_MAX = Number(process.env.MEM_BODY_MAX) || 400
 // 法学卡的 [[物债二分]] 链接：17037 个链接名若原样入索引，会变成大量以链接名为 token 的
 // 噪声（同一概念在每张卡里出现一次，idf 被压扁）。入索引前剥括号、保留锚文本。
@@ -87,9 +89,10 @@ const CJK = /[\u4e00-\u9fff]/
 
 // 切分方式（2026-11-20 加，用于 CodeRAG 与官方 BM25 对齐的实验）：
 //   regex（默认）：现状，中文 bigram + ASCII 整词，纯数字丢弃
+//   engineering：同 regex，保留 3–5 位数字（端口、错误码等），去掉 ASCII 句末点号
 //   ws：按空白切分（对齐 pyserini 的 JWhiteSpaceAnalyzer），仍保留中文 bigram 与过滤规则
 //   ws_raw：按空白切分且不过滤（最贴近 Lucene whitespace analyzer 的行为）
-// 三种都用于 query 与文档两侧，与官方「索引 -pretokenized + 检索 JWhiteSpaceAnalyzer」同构。
+// 四种都用于 query 与文档两侧，与官方「索引 -pretokenized + 检索 JWhiteSpaceAnalyzer」同构。
 const TOKENIZER = process.env.MEM_TOKENIZER || 'regex'
 
 // ---- 写入设置校验 ---------------------------------------------------------
@@ -116,6 +119,12 @@ export function writeSettings() {
     embedModel: EMBED_MODEL,
     embedDim: EMBED_DIM,
     formatVersion: 2,
+    parserVersion: 2, // CRLF 原子、更新记录、完整 scope 标签
+    bodySections: BODY_SECTIONS_RAW,
+    bodyMin: BODY_MIN,
+    bodyMax: BODY_MAX,
+    wholeBody: process.env.MEM_BODY_WHOLE === '1',
+    stripWikilinks: STRIP_WIKILINKS,
   }
 }
 
@@ -144,9 +153,10 @@ export function tokenize(text) {
   const s = String(text || '').toLowerCase()
   const out = new Map()
   const add = (t, w = 1) => { if (!t) return; out.set(t, (out.get(t) || 0) + w) }
-  const re = TOKENIZER === 'regex' ? /[\u4e00-\u9fff]+|[a-z0-9][a-z0-9._-]*/g : /\S+/g
+  const engineering = TOKENIZER === 'engineering'
+  const re = TOKENIZER === 'regex' || engineering ? /[\u4e00-\u9fff]+|[a-z0-9][a-z0-9._-]*/g : /\S+/g
   for (const m of s.matchAll(re)) {
-    const tok = m[0]
+    const tok = engineering ? m[0].replace(/\.+$/, '') : m[0]
     if (CJK.test(tok)) {
       if (tok.length === 1) { if (!STOP.has(tok)) add(tok); continue }
       for (let i = 0; i < tok.length - 1; i++) add(tok.slice(i, i + 2))
@@ -154,7 +164,7 @@ export function tokenize(text) {
     } else if (TOKENIZER === 'ws_raw') {
       add(tok)
     } else {
-      if (tok.length >= 2 && !/^\d+$/.test(tok)) add(tok)
+      if (tok.length >= 2 && (!/^\d+$/.test(tok) || (engineering && /^\d{3,5}$/.test(tok)))) add(tok)
     }
   }
   return out
@@ -169,7 +179,7 @@ function parseCardFile(text) {
   const scalar = (key) => {
     for (const l of lines) {
       const eq = l.indexOf(':')
-      if (eq <= 0) continue
+      if (eq <= 0 || /^\s/.test(l)) continue
       if (l.slice(0, eq).trim() === key) return l.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '')
     }
     return ''
@@ -178,11 +188,11 @@ function parseCardFile(text) {
   // scope：跨域收窄用（belief 卡自带 domain:code / domain:writing / user:universal）。
   // 只做结构化读取，不在检索层猜测语义；不传 scope 时完全不过滤。
   const scopeRaw = scalar('scope') || ''
-  const scope = scopeRaw.replace(/^\[|\]$/g, '').split(',').map((t) => t.trim()).filter(Boolean)
+  const scope = scopeRaw.replace(/^\[|\]$/g, '').split(',').map((t) => t.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean)
 
   // 原子块：只认我们自己的字段名（见 memory-migrate-v2.mjs 的注释）
   const atoms = []
-  const am = /^atoms:\n([\s\S]*?)(?=^\S|$(?![\s\S]))/m.exec(fm)
+  const am = /^atoms:\r?\n([\s\S]*?)(?=^\S|$(?![\s\S]))/m.exec(fm)
   if (am) {
     let cur = null
     for (const line of am[1].split(/\r?\n/)) {
@@ -254,18 +264,29 @@ function indexCardInto(stmts, rel, text, card, mtimeMs) {
     // 正文的「答案型」小节也入库：同一张卡里再切一份段落级原子，
     // id 前缀 b- 与 frontmatter 原子区分，重排与输出时可直接引用。
     let nBodyAtom = 0
+    const fallbackLines = []
     {
-      const bodyRaw = text.split(/^---$/m).slice(2).join('')
+      const bodyRaw = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
       let inTarget = false
+      let inUpdate = false
       for (const line of bodyRaw.split('\n')) {
         const h = /^#{2,3}\s+(.+)$/.exec(line.trim())
-        if (h) { inTarget = BODY_SECTIONS.test(h[1].trim()); continue }
+        if (h) {
+          const heading = h[1].trim()
+          inUpdate = /^更新记录(?:\s|$)/.test(heading)
+          inTarget = inUpdate || BODY_SECTIONS.test(heading)
+          if (!inUpdate && !card.atoms.length) fallbackLines.push(line)
+          continue
+        }
+        if (!inUpdate && !card.atoms.length) fallbackLines.push(line)
         if (!inTarget) continue
+        // 插件追加短行，MCP 在标题上加日期。两种格式都必须可查。
         const seg = stripLinks(line.trim())
-        if (seg.length < BODY_MIN || seg.length > BODY_MAX) continue
+        if (!seg || (!inUpdate && (seg.length < BODY_MIN || seg.length > BODY_MAX))) continue
         const bid = 'b-' + crypto.createHash('sha1').update(rel + '|' + seg).digest('hex').slice(0, 10)
         insAtom.run(bid, cid, seg, 'body', 'body', 1, '', 0.6, seg.length, null)
-        counters.atoms++; nBodyAtom++
+        counters.atoms++
+        if (!inUpdate) nBodyAtom++ // 普通卡追加更新后仍需走正文兜底
         for (const [tok, tf] of tokenize(seg)) { insPost.run(tok, bid, tf); counters.posts++ }
       }
     }
@@ -273,7 +294,8 @@ function indexCardInto(stmts, rel, text, card, mtimeMs) {
     // 「card: 概念名 + 自由正文」格式），按空行切段落入索引，
     // 否则这类卡只有标题可检索、正文字段为空，BM25F 无从加权。
     if (!card.atoms.length && nBodyAtom === 0) {
-      const bodyRaw = text.split(/^---$/m).slice(2).join('')
+      // 更新记录已经逐行入库，兜底分段不能重复写入同一条依据。
+      const bodyRaw = fallbackLines.join('\n')
       // 整卡入库 vs 按空行切段落。
       //
       // 代码卡片（kind: code）必须整卡入库：代码没有 Markdown 小节，会落进这条兜底路径，
@@ -303,10 +325,54 @@ function indexCardInto(stmts, rel, text, card, mtimeMs) {
 
 export async function build() {
   await fs.mkdir(path.dirname(DB_PATH), { recursive: true })
-  await fs.rm(DB_PATH, { force: true })
+  const files = await walk(VAULT)
   const db = new DatabaseSync(DB_PATH)
+  let result
+  try {
+    // 同一 WAL 事务内更新表结构、内容和元数据。失败时读者仍能用上次的索引。
+    db.exec('PRAGMA journal_mode=WAL')
+    db.exec('BEGIN IMMEDIATE')
+    result = await rebuildTables(db, files)
+    db.exec('COMMIT')
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK')
+    throw error
+  } finally {
+    db.close()
+  }
+  try {
+    await fs.mkdir(path.dirname(STAMP_PATH), { recursive: true })
+    await fs.writeFile(STAMP_PATH, String(Date.now()), 'utf8')
+  } catch { /* 时间标记为辅助信息，不影响已提交的索引 */ }
+  await writeSig(VAULT, await contentSignature(VAULT))
+  return result
+}
+
+// BM25F 的全库分母只在索引更新时计算，检索时只读取命中卡片的长度。
+function fieldAverages(db) {
+  return db.prepare(`SELECT AVG(t) AS t, AVG(b) AS b FROM (
+    SELECT SUM(CASE WHEN nature='title' THEN len ELSE 0 END) AS t,
+           SUM(CASE WHEN nature='title' THEN 0 ELSE len END) AS b
+    FROM atoms GROUP BY card_id
+  )`).get()
+}
+
+function updateStatistics(db) {
+  const avg = db.prepare('SELECT AVG(len) v FROM atoms').get()?.v || 1
+  const put = db.prepare('INSERT OR REPLACE INTO meta VALUES (?,?)')
+  put.run('avgdl', String(avg))
+  put.run('field_averages', JSON.stringify(fieldAverages(db)))
+  put.run('built_at', new Date().toISOString())
+  return avg
+}
+
+async function rebuildTables(db, files) {
   db.exec(`
-    PRAGMA journal_mode=WAL;
+    DROP TABLE IF EXISTS atom_tags;
+    DROP TABLE IF EXISTS postings;
+    DROP TABLE IF EXISTS atoms;
+    DROP TABLE IF EXISTS cards;
+    DROP TABLE IF EXISTS meta;
     CREATE TABLE cards (id TEXT PRIMARY KEY, path TEXT, title TEXT, kind TEXT, status TEXT, mtime INTEGER, scope TEXT);
     CREATE TABLE atoms (id TEXT PRIMARY KEY, card_id TEXT, text TEXT, nature TEXT, subject TEXT,
                         active INTEGER, evidence TEXT, conf REAL, len INTEGER, fact_key TEXT);
@@ -315,43 +381,25 @@ export async function build() {
     CREATE INDEX idx_postings_token ON postings(token);
     CREATE INDEX idx_atoms_card ON atoms(card_id);
   `)
-  const files = await walk(VAULT)
   const insCard = db.prepare('INSERT OR REPLACE INTO cards (id,path,title,kind,status,mtime,scope) VALUES (?,?,?,?,?,?,?)')
   const insAtom = db.prepare('INSERT OR REPLACE INTO atoms VALUES (?,?,?,?,?,?,?,?,?,?)')
   const insPost = db.prepare('INSERT OR REPLACE INTO postings VALUES (?,?,?)')
   const insTag = db.prepare('INSERT OR REPLACE INTO atom_tags VALUES (?,?)')
 
   let nCards = 0, nAtoms = 0, nPost = 0
-  db.exec('BEGIN')
   for (const rel of files) {
-    let text
-    try { text = await fs.readFile(path.join(VAULT, rel), 'utf8') } catch { continue }
+    const text = await fs.readFile(path.join(VAULT, rel), 'utf8')
     const card = parseCardFile(text)
     if (!card) continue
     const st = await fs.stat(path.join(VAULT, rel))
-    const c = indexCardInto({ insCard, insAtom, insPost, insTag }, rel, text, card, Math.round(st.mtimeMs))
+    const c = indexCardInto({ insCard, insAtom, insPost, insTag }, rel, text, card, st.mtimeMs)
     nCards += c.cards; nAtoms += c.atoms; nPost += c.posts
   }
-  db.exec('COMMIT')
-  // 统计表（avgdl 用）
-  const avg = db.prepare('SELECT AVG(len) v FROM atoms').get()?.v || 1
-  db.exec(`CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)`)
-  db.prepare('INSERT OR REPLACE INTO meta VALUES (?,?)').run('avgdl', String(avg))
-  db.prepare('INSERT OR REPLACE INTO meta VALUES (?,?)').run('built_at', new Date().toISOString())
+  db.exec('CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)')
+  const avg = updateStatistics(db)
   // 写入设置：这份索引是「用哪套 tokenizer / 哪个向量空间」建出来的。空库/首次建库
   // 一定会走到这里，因此不存在「没有登记就查询」的正常路径。
   db.prepare('INSERT OR REPLACE INTO meta VALUES (?,?)').run('write_settings', JSON.stringify(writeSettings()))
-  db.close()
-  // 新鲜度标记：memory-server 的 ensureFresh 拿它跟卡片 mtime 比。缺了它，新建的库会被
-  // 误判成「落后 56 年」并触发一次无用的后台同步（2026-11-14 实测踩到）。
-  try {
-    await fs.mkdir(path.dirname(STAMP_PATH), { recursive: true })
-    await fs.writeFile(STAMP_PATH, String(Date.now()), 'utf8')
-  } catch {}
-  // 内容签名：记录「这份索引覆盖到 vault 的哪个状态」。检索侧据此判新鲜度，
-  // 不再比较「卡片 max mtime 与进程时钟」——旧做法漏判删卡与 mtime 回退，
-  // 实测 60 次判定误判 20 次（见 src/freshness.mjs 头部注释）。
-  await writeSig(VAULT, await contentSignature(VAULT))
   return { nCards, nAtoms, nPost, avg }
 }
 
@@ -370,7 +418,7 @@ export async function build() {
  *   2. 读索引 cards 表得到 { rel: mtime }
  *   3. 差值 = 新增 + mtime 变化 + 磁盘已删
  *   4. 对每个变化卡：先删它在 atoms/postings/atom_tags/cards 的旧行，再重新入库
- *   5. 只在有新原子时才重算 avgdl；没有变化就直接返回
+ *   5. 索引变化时在同一事务内重算统计量，更新缓存版本
  *
  * @param {{force?:boolean, dryRun?:boolean}} opts
  * @returns {Promise<{added:number,updated:number,deleted:number,skipped:number,nCards:number,nAtoms:number,nPost:number,avg:number,ms:number}>}
@@ -388,7 +436,7 @@ export async function sync({ force = false, dryRun = false } = {}) {
   const files = await walk(VAULT)
   const disk = new Map()
   for (const rel of files) {
-    try { disk.set(rel, Math.round((await fs.stat(path.join(VAULT, rel))).mtimeMs)) } catch { /* 读不到就当不存在 */ }
+    disk.set(rel, (await fs.stat(path.join(VAULT, rel))).mtimeMs)
   }
 
   const db = new DatabaseSync(DB_PATH)
@@ -429,7 +477,7 @@ export async function sync({ force = false, dryRun = false } = {}) {
       console.log('[sync] 索引缺少写入设置登记，已按当前代码设置回填（历史设置无法回溯）')
     }
   } catch (error) {
-    db.close()
+    if (db.isOpen !== false) db.close()
     throw error
   }
   const indexed = new Map()
@@ -476,13 +524,13 @@ export async function sync({ force = false, dryRun = false } = {}) {
   const cidOf = (rel) => crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12)
 
   let nAtoms = 0, nPost = 0
+  let avg
   db.exec('BEGIN')
   try {
     for (const [rel, mtime] of toAdd) {
       const cid = cidOf(rel)
       delPosts.run(cid); delTags.run(cid); delAtoms.run(cid); delCard.run(cid)
-      let text
-      try { text = await fs.readFile(path.join(VAULT, rel), 'utf8') } catch { continue }
+      const text = await fs.readFile(path.join(VAULT, rel), 'utf8')
       const card = parseCardFile(text)
       if (!card) continue
       const c = indexCardInto(stmts, rel, text, card, mtime)
@@ -494,6 +542,7 @@ export async function sync({ force = false, dryRun = false } = {}) {
       delPosts.run(cid); delTags.run(cid); delAtoms.run(cid); delCard.run(cid)
       stat.deleted++
     }
+    avg = updateStatistics(db)
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
@@ -501,10 +550,6 @@ export async function sync({ force = false, dryRun = false } = {}) {
     throw error
   }
 
-  // avgdl 只在原子数变化时重算
-  const avg = db.prepare('SELECT AVG(len) v FROM atoms').get()?.v || 1
-  db.prepare('INSERT OR REPLACE INTO meta VALUES (?,?)').run('avgdl', String(avg))
-  db.prepare('INSERT OR REPLACE INTO meta VALUES (?,?)').run('built_at', new Date().toISOString())
   const nCards = db.prepare('SELECT COUNT(*) c FROM cards').get()?.c || 0
   const totalAtoms = db.prepare('SELECT COUNT(*) c FROM atoms').get()?.c || 0
   const totalPost = db.prepare('SELECT COUNT(*) c FROM postings').get()?.c || 0
@@ -545,16 +590,11 @@ export function countCards({ includeDeleted = true } = {}) {
   } finally { db.close() }
 }
 
-/** @returns {{ranked: Array<{cardId,path,title,score,atom,hitTokens}>, stats}} */
-/** scope 过滤：只在显式传入且索引有 scope 列时生效，否则返回 null（不过滤）。
- *  2026-11-20 之前建的索引没有 scope 列，这里静默降级——加字段不改旧库行为。 */
-function resolveScope(db, scope) {
-  const list = Array.isArray(scope) ? scope.map((x) => String(x).trim()).filter(Boolean) : []
-  if (!list.length) return null
-  try {
-    const has = db.prepare("SELECT COUNT(*) c FROM pragma_table_info('cards') WHERE name = 'scope'").get().c > 0
-    return has ? list : null
-  } catch { return null }
+// 仅展开最终返回的卡片。json_each 对空列表同样有效，也不受 SQL 参数个数限制。
+function cardMetadata(db, ids) {
+  const rows = db.prepare('SELECT id, path, title, kind FROM cards WHERE id IN (SELECT value FROM json_each(?))')
+    .all(JSON.stringify(ids))
+  return new Map(rows.map((row) => [row.id, row]))
 }
 
 export function query(q, { limit = 10, minScore = 0, includeDeleted = false, activeOnly = !includeDeleted, titleW = TITLE_W, k1 = K1, b = B, titlePrior = TITLE_PRIOR, scope = null } = {}) {
@@ -562,11 +602,7 @@ export function query(q, { limit = 10, minScore = 0, includeDeleted = false, act
   const terms = [...tokenize(q).keys()]
   if (!terms.length) { db.close(); return { ranked: [], stats: { terms: 0 } } }
   const ph = terms.map(() => '?').join(',')
-  const scopeList = resolveScope(db, scope)
-  const scopeClause = scopeList
-    ? ` AND c.scope IS NOT NULL AND c.scope != '' AND (${scopeList.map(() => 'c.scope LIKE ?').join(' OR ')})`
-    : ''
-  const scopeArgs = scopeList ? scopeList.map((x) => `%${x}%`) : []
+  const { clause: scopeClause, args: scopeArgs } = scopeFilter(db, scope)
   const rows = db.prepare(`
     SELECT p.token, p.tf, p.atom_id, a.card_id, a.text, a.len, a.nature
     FROM postings p JOIN atoms a ON a.id = p.atom_id
@@ -582,21 +618,27 @@ export function query(q, { limit = 10, minScore = 0, includeDeleted = false, act
   if (BM25F) {
     // 分字段打分：先按 (token, 卡) 聚合 title/正文的加权 tf，再统一进饱和函数
     const lens = new Map()
-    for (const x of db.prepare('SELECT card_id, nature, SUM(len) s FROM atoms GROUP BY card_id, nature').all()) {
+    const ids = [...new Set(rows.map(r => r.card_id))]
+    for (const x of db.prepare(`SELECT card_id, nature, SUM(len) s FROM atoms
+      WHERE card_id IN (SELECT value FROM json_each(?)) GROUP BY card_id, nature`).all(JSON.stringify(ids))) {
       const cur = lens.get(x.card_id) || { t: 0, b: 0 }
       if (x.nature === 'title') cur.t += x.s
       else cur.b += x.s
       lens.set(x.card_id, cur)
     }
-    let sumT = 0, sumB = 0
-    for (const v of lens.values()) { sumT += v.t; sumB += v.b }
-    const nCard = Math.max(1, lens.size)
-    const avgT = sumT / nCard || 1
-    const avgB = sumB / nCard || 1
+    const saved = db.prepare("SELECT v FROM meta WHERE k='field_averages'").get()?.v
+    const averages = saved ? JSON.parse(saved) : fieldAverages(db)
+    const avgT = averages.t || 1
+    const avgB = averages.b || 1
     const perCardTok = new Map()
+    const evidence = new Map()
     for (const r of rows) {
+      // 每个 (atom, token) 只有一行。按命中词的 idf 之和挑证据，避免先遍历到的泛词盖过错误码。
+      const atom = evidence.get(r.atom_id) || { row: r, weight: 0 }
+      atom.weight += idf(r.token)
+      evidence.set(r.atom_id, atom)
       const key = r.card_id + '|' + r.token
-      const cur = perCardTok.get(key) || { cardId: r.card_id, token: r.token, tt: 0, tb: 0, text: r.text, nature: r.nature }
+      const cur = perCardTok.get(key) || { cardId: r.card_id, token: r.token, tt: 0, tb: 0 }
       if (r.nature === 'title') cur.tt += r.tf
       else cur.tb += r.tf
       perCardTok.set(key, cur)
@@ -606,14 +648,21 @@ export function query(q, { limit = 10, minScore = 0, includeDeleted = false, act
       const tfw = BM25F_W_TITLE * cur.tt / (1 - b + b * (L.t || 1) / avgT)
         + BM25F_W_BODY * cur.tb / (1 - b + b * (L.b || 1) / avgB)
       if (tfw <= 0) continue
-      const dfv = dfMap.get(cur.token) || 0
-      const idf = Math.log((N - dfv + 0.5) / (dfv + 0.5) + 1)
-      const w = idf * (tfw * (k1 + 1)) / (tfw + k1)
-      // BM25F：同一张卡的多个查询词分数必须累加（BM25 是 Σ over terms），不能按卡取最大
-      const prev = perAtom.get(cur.cardId) || { atomId: 'f-' + cur.cardId, cardId: cur.cardId, text: cur.text, nature: cur.nature, score: 0, hits: 0 }
+      const w = idf(cur.token) * (tfw * (k1 + 1)) / (tfw + k1)
+      const prev = perAtom.get(cur.cardId) || { cardId: cur.cardId, score: 0, hits: 0 }
       prev.score += w
       prev.hits += 1
       perAtom.set(cur.cardId, prev)
+    }
+    const best = new Map()
+    for (const { row, weight } of evidence.values()) {
+      const card = perAtom.get(row.card_id)
+      if (!card) continue
+      // 只在确实没有正文命中时展示标题。证据选择不改变卡片排序。
+      const priority = row.nature === 'title' ? 0 : weight
+      if (priority <= (best.get(row.card_id) ?? -1)) continue
+      best.set(row.card_id, priority)
+      Object.assign(card, { atomId: row.atom_id, text: row.text, nature: row.nature })
     }
   }
   for (const r of rows) {
@@ -648,7 +697,6 @@ export function query(q, { limit = 10, minScore = 0, includeDeleted = false, act
       if (cov > 0) c.score *= 1 + titlePrior * cov
     }
   }
-  const meta = new Map(db.prepare('SELECT id, path, title, kind FROM cards').all().map((c) => [c.id, c]))
   // 标题路：按标题原子命中的查询词覆盖率排序，与 BM25 名次做 RRF（名次融合，不用系数乘法）
   if (TITLE_ROUTE_W > 0) {
     const bmOrder = [...perCard.values()].sort((a, b) => b.score - a.score)
@@ -664,11 +712,13 @@ export function query(q, { limit = 10, minScore = 0, includeDeleted = false, act
       c.rrf = 1 / (60 + bi + 1) + (ti === undefined ? 0 : TITLE_ROUTE_W / (60 + ti + 1))
     }
   }
-  const ranked = [...perCard.values()]
-    .map((c) => ({ ...c, path: meta.get(c.cardId)?.path || '', title: meta.get(c.cardId)?.title || '', kind: meta.get(c.cardId)?.kind || '' }))
+  const top = [...perCard.values()]
     .filter((c) => c.score >= minScore)
     .sort((a, b) => (TITLE_ROUTE_W > 0 ? (b.rrf ?? 0) - (a.rrf ?? 0) : b.score - a.score))
     .slice(0, limit)
+  const meta = cardMetadata(db, top.map((c) => c.cardId))
+  const ranked = top
+    .map((c) => ({ ...c, path: meta.get(c.cardId)?.path || '', title: meta.get(c.cardId)?.title || '', kind: meta.get(c.cardId)?.kind || '' }))
   db.close()
   return { ranked, stats: { terms: terms.length, candidateAtoms: perAtom.size, N } }
 }
@@ -713,7 +763,7 @@ let _vecCache = null
 let _vecKey = null
 
 export function loadVectors() {
-  const dir = path.join(VAULT, '.index')
+  const dir = resolveIndexDir(VAULT)
   try {
     const jp = path.join(dir, 'vectors.json')
     const fp = path.join(dir, 'vectors.f32')
@@ -731,10 +781,11 @@ export function loadVectors() {
 }
 
 /** 余弦 top-k（向量已 normalize，点积即余弦） */
-export function vectorTopK(qvec, v, k = 100) {
+export function vectorTopK(qvec, v, k = 100, allowed = null) {
   const { f32, dim, n, ids } = v
   const scored = []
   for (let i = 0; i < n; i++) {
+    if (allowed && !allowed.has(ids[i])) continue
     let s = 0
     const off = i * dim
     for (let d = 0; d < dim; d++) s += qvec[d] * f32[off + d]
@@ -790,20 +841,16 @@ export function hybridQuery(q, { limit = 5, qvec = null, k = 60, weights = null,
   if (qvec) {
     const v = loadVectors()
     if (v) {
-      const hits = vectorTopK(qvec, v, 200)
+      // 先排除已删、失效、过期及范围外的原子，避免它们耗尽前 200 个名额。
       const db = new DatabaseSync(DB_PATH, { readOnly: true })
-      // 向量路同样要过 scope：否则融合会把 scope 外的卡从 dense 一路带回来，
-      // BM25 那路过滤就白做了。
-      const vScope = resolveScope(db, scope)
-      let vSql = 'SELECT a.id, a.card_id FROM atoms a LEFT JOIN cards c ON c.id = a.card_id WHERE 1=1'
-      const vArgs = []
-      if (!includeDeleted) vSql += " AND COALESCE(c.status,'') != 'deleted'"
-      if (vScope) {
-        vSql += ` AND c.scope IS NOT NULL AND c.scope != '' AND (${vScope.map(() => 'c.scope LIKE ?').join(' OR ')})`
-        vArgs.push(...vScope.map((x) => `%${x}%`))
-      }
-      const atomCard = new Map(db.prepare(vSql).all(...vArgs).map((r) => [r.id, r.card_id]))
+      const { clause, args } = scopeFilter(db, scope)
+      const rows = db.prepare(`
+        SELECT a.id, a.card_id FROM atoms a JOIN cards c ON c.id = a.card_id
+        WHERE 1=1 ${includeDeleted ? '' : "AND a.active = 1 AND COALESCE(c.status,'') != 'deleted'"}${clause}
+      `).all(...args)
       db.close()
+      const atomCard = new Map(rows.map((r) => [r.id, r.card_id]))
+      const hits = vectorTopK(qvec, v, 200, atomCard)
       const seen = new Set()
       const seq = []
       for (const h of hits) {
@@ -828,14 +875,19 @@ export function hybridQuery(q, { limit = 5, qvec = null, k = 60, weights = null,
   })
   const top = [...acc.values()].sort((a, b) => b.score - a.score).slice(0, limit)
   const db = new DatabaseSync(DB_PATH, { readOnly: true })
-  const info = new Map(db.prepare('SELECT id, path, title, kind FROM cards').all().map((r) => [r.id, r]))
+  const ids = top.map((t) => t.cardId)
+  const info = cardMetadata(db, ids)
   // 2026-11-21 修两件事：
   // 1) hitAtoms 原来查 `WHERE nature != 'title'`，标题命中时为空，展示层只能退回 h.text
   //    （=该卡第一个非标题原子），给出的「依据」与查询无关。现在 atomInfo 含 title，
   //    让展示层能区分「仅标题匹配」与「内容真命中」。
   // 2) atomText 必须继续排除 title：它给的是「卡内代表内容」，若取到标题就等于
   //    什么都没说，会让「仅标题匹配」的提示退化成标题复读。
-  const allAtomRows = db.prepare('SELECT id, card_id, text, nature, fact_key FROM atoms').all()
+  const allAtomRows = db.prepare(`
+    SELECT id, card_id, text, nature, fact_key FROM atoms
+    WHERE card_id IN (SELECT value FROM json_each(?)) ${includeDeleted ? '' : 'AND active = 1'}
+    ORDER BY rowid
+  `).all(JSON.stringify(ids))
   const atomText = new Map(allAtomRows.filter((r) => r.nature !== 'title').map((r) => [r.card_id, r.text]))
   const atomInfo = new Map(allAtomRows.map((r) => [r.id, { text: r.text, nature: r.nature }]))
   // 2026-11-21：把「一张卡的全部实质原子」也取出来。
