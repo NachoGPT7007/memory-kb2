@@ -14,7 +14,9 @@
     "stats": "node bin/memory-kb2.mjs stats",
     "selfcheck": "node bin/memory-kb2.mjs selfcheck",
     "serve": "node bin/memory-kb2.mjs serve",
-    "test": "node scripts/smoke.mjs",
+    "test": "node scripts/smoke.mjs && node scripts/test-slot-conflict.mjs && node scripts/test-sync.mjs && node scripts/test-personal.mjs",
+    "test:mcp": "node scripts/test-mcp-scope.mjs",
+    "bench:personal": "node bench/eval-personal.mjs",
     "sync": "node bin/memory-kb2.mjs index --sync",
     "audit": "node scripts/audit-atoms.mjs"
   },
