@@ -19,12 +19,41 @@ import { DatabaseSync } from 'node:sqlite'
 import { promises as fsp, readFileSync, existsSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import crypto from 'node:crypto'
 import * as api from './embed-api.mjs'
 import { resolveVault, resolveDbPath } from './paths.mjs'
 import { WEAK_COS } from './constants.mjs'
 import { contentSignature, sigEquals, readSig } from './freshness.mjs'
 import { scopeFilter } from './scope.mjs'
 import { findSlotConflicts } from './slot-conflict.mjs'
+import { validateRequest } from './case-codec.mjs'
+import { loadCaseEvents } from './case-index.mjs'
+import { answerCases } from './case-retrieval.mjs'
+import { loadTrustedProbes } from './case-probe.mjs'
+
+const PACKAGE = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+
+// 工程排障案例对照默认关闭。关闭时工具列表与原版完全一致；开启才注册 memory_cases。
+const CASES_ON = process.env.MEM_CASES === '1'
+const CASE_REQUEST_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    symptom: { type: 'string', minLength: 1, maxLength: 320 },
+    component: { type: 'string', pattern: '^[a-z][a-z0-9_-]{0,63}$' },
+    scope: { type: 'array', minItems: 1, maxItems: 8, uniqueItems: true, items: { type: 'string', pattern: '^[a-z0-9_-]+:[a-z0-9._-]+$' } },
+    observed: {
+      type: 'object', maxProperties: 16,
+      propertyNames: { type: 'string', pattern: '^[a-z][a-z0-9_-]{0,63}$' },
+      additionalProperties: { type: 'string', pattern: '^[a-z0-9][a-z0-9._-]{0,95}$' },
+    },
+    budget: { type: 'integer', minimum: 1, maximum: 5 },
+  },
+  required: ['symptom', 'component', 'scope', 'observed', 'budget'],
+}
+function caseError(code, message) {
+  return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: { code, message } }) }] }
+}
 
 // ---- 抽取式改写（别名扩展，确定性，零生成）--------------------------------
 // 只作用于词法路：hybridQuery 的 bm25Query 参数把改写限制在 BM25，向量路仍用原 query
@@ -274,10 +303,11 @@ const STAMP = path.join(VAULT, '.index', '.last-sync')
 const SYNC_SCRIPT = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'vendor/embed/sync-index.mjs')
 let lastCheck = 0
 let lastSigKey = ''
-let syncing = false
+let syncPromise = null
 let lastStale = { stale: false, lagMs: 0 }
 
-/** 最多每 60 秒真正检查一次；落后则后台拉起 sync（不阻塞当前查询） */
+/** 最多每 60 秒真正检查一次；落后则同步等待 sync 完成，避免把撤回/更新前的旧索引
+ *  或旧结果缓存再次当成有效依据返回（读后撤回必须立刻生效）。 */
 async function ensureFresh() {
   const now = Date.now()
   // 判定依据是「内容签名」而不是时间戳（2026-11-21 改，依据见 src/freshness.mjs）：
@@ -290,7 +320,9 @@ async function ensureFresh() {
   // 否则另一个进程刚同步完，本进程还会把「落后 N 分钟」的旧结论返回用户。
   const indexed = await readSig(VAULT)
   const sigKey = indexed ? `${indexed.count}|${indexed.maxMtimeNs}|${indexed.totalBytes}` : ''
-  if (now - lastCheck < 60_000 && sigKey === lastSigKey) return lastStale
+  // 注意：不能因为「索引记录的签名没变」就跳过磁盘签名检查——磁盘在两次查询之间
+  // 被改写时，索引签名文件本身不会变（要同步后才变）。每次都比对磁盘，才能让
+  // 读后撤回/更新立即失效（代码版本里曾因 60 秒短路把旧结果从缓存里又返回一次）。
   lastCheck = now
   lastSigKey = sigKey
 
@@ -301,13 +333,23 @@ async function ensureFresh() {
   const idxNs = indexed ? BigInt(indexed.maxMtimeNs || 0) : 0n
   const lagMs = diskNs > idxNs ? Number((diskNs - idxNs) / 1_000_000n) : 0
   lastStale = { stale, lagMs }
-  if (stale && !syncing) {
-    syncing = true
-    try {
-      const { spawn } = await import('node:child_process')
-      spawn('node', [SYNC_SCRIPT], { detached: true, stdio: 'ignore' }).unref()
-    } catch {}
-    setTimeout(() => { syncing = false }, 120_000)
+  if (stale) {
+    if (!syncPromise) {
+      syncPromise = (async () => {
+        try {
+          await idx.sync()
+          resultCache.clear()
+        } catch { /* 同步失败时下一轮仍会判定 stale，不把旧结论当新鲜结果 */ }
+        finally { syncPromise = null }
+      })()
+    }
+    await syncPromise
+    const afterIndex = await readSig(VAULT)
+    const afterDisk = await contentSignature(VAULT)
+    const stillStale = !sigEquals(afterIndex, afterDisk)
+    lastStale = { stale: stillStale, lagMs: stillStale ? lagMs : 0 }
+    lastSigKey = afterIndex ? `${afterIndex.count}|${afterIndex.maxMtimeNs}|${afterIndex.totalBytes}` : ''
+    lastCheck = Date.now()
   }
   return lastStale
 }
@@ -399,7 +441,7 @@ function detectProfile() {
   return PROFILE
 }
 
-const server = new Server({ name: 'memory-kb2', version: '0.4.0' }, { capabilities: { tools: {} } })
+const server = new Server({ name: 'memory-kb2', version: PACKAGE.version }, { capabilities: { tools: {} } })
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
@@ -470,6 +512,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       description: '查看记忆索引状态（卡片数、原子数、向量化与重排模型、API 状态与最近失败原因）。',
       inputSchema: { type: 'object', properties: {} },
     },
+    ...(CASES_ON ? [{
+      name: 'memory_cases',
+      description: '只读的工程排障案例对照：按症状、组件、可见范围和已有观测检索历史经历，返回条件匹配/缺失/冲突、可直接引用的步骤证据与可区分的一步只读检查建议。不返回当前故障的确定根因，不执行修复；需要再次调用以带入新观测。',
+      inputSchema: CASE_REQUEST_SCHEMA,
+    }] : []),
   ],
 }))
 
@@ -569,6 +616,122 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
   }
 
+  if (name === 'memory_cases') {
+    if (!CASES_ON) return { content: [{ type: 'text', text: '未知工具：memory_cases' }], isError: true }
+    const reqErrors = validateRequest(args)
+    if (reqErrors.length) return caseError('invalid_request', reqErrors.join('；'))
+    try {
+      // 先同步到最新索引；同步失败仍为 stale 时拒绝用旧索引回答（撤回复活防线）。
+      const fresh = await ensureFresh()
+      if (fresh.stale) return caseError('index_stale', '索引未同步到最新卡库，无法给出可核验的历史对照')
+      const db = new DatabaseSync(DB, { readOnly: true })
+      let hasCaseTables = false
+      try {
+        hasCaseTables = db.prepare("SELECT COUNT(*) c FROM sqlite_master WHERE type='table' AND name='case_events'").get().c > 0
+      } catch { hasCaseTables = false }
+      if (!hasCaseTables) {
+        db.close()
+        return caseError('cases_not_indexed', '当前索引未包含案例投影（需以 MEM_CASES=1 重建或同步索引）')
+      }
+      const allCases = loadCaseEvents(db, { statuses: ['approved'], validity: 'active' })
+      db.close()
+
+      // 可见库是安全边界：先按完整标签任一匹配，再按组件硬过滤；过滤发生在召回截断之前。
+      let scopeEligible = allCases.filter((c) => c.scope.some((tag) => args.scope.includes(tag)))
+      let componentEligible = scopeEligible.filter((c) => c.component === args.component)
+
+      // 可选：宿主提供获准的证据目录时，仅有可解析证据的步骤才可用。
+      let evidenceCheck = null
+      if (process.env.MEM_CASE_EVIDENCE_DIR) {
+        const dir = path.resolve(process.env.MEM_CASE_EVIDENCE_DIR)
+        evidenceCheck = (id) => {
+          try {
+            const f = path.resolve(dir, id)
+            if (!f.startsWith(dir + path.sep)) return false
+            return existsSync(f) || existsSync(path.join(dir, id + '.md')) || existsSync(path.join(dir, id + '.json')) || existsSync(path.join(dir, id + '.txt'))
+          } catch { return false }
+        }
+      }
+
+      const degraded = []
+      let probes = new Map()
+      try {
+        probes = loadTrustedProbes(process.env.MEM_CASE_PROBES)
+      } catch (e) {
+        return caseError('invalid_probe_catalog', `可信检查目录不可用：${String(e?.message || e)}`)
+      }
+      if (!probes.size) degraded.push('no_trusted_probes')
+      // v1 的案例候选只走词法路；向量/模型不可用是显式降级，不伪装成完整混合检索。
+      degraded.push('lexical_only')
+      let vectorReady = false
+      if (process.env.MEM_VECTOR !== '0') {
+        try { vectorReady = Boolean(idx.loadVectors?.()) } catch { vectorReady = false }
+      }
+      if (!vectorReady) degraded.push('vector_unavailable')
+
+      const buildAnswer = () => {
+        // 复用原词法检索找候选：硬过滤集合先传入，再截断；症状、已知观测作为检索信号，
+        // 历史结论/解决程度/最终修复不参与第一轮匹配。
+        const allowedCards = [...new Set(componentEligible.map((c) => c.cardId))]
+        const lexicalRank = new Map()
+        if (allowedCards.length) {
+          const q = [args.symptom, ...Object.entries(args.observed).flatMap(([k, v]) => [k, v])].join(' ')
+          const lex = idx.query(q, {
+            limit: Math.max(200, allowedCards.length),
+            includeDeleted: false,
+            scope: args.scope,
+            allowedCards,
+          })
+          lex.ranked.forEach((h, i) => { if (!lexicalRank.has(h.cardId)) lexicalRank.set(h.cardId, i) })
+        }
+        return answerCases({
+          input: args,
+          cases: scopeEligible,
+          lexicalRank,
+          probes,
+          degraded,
+          stats: { scopeEligible: scopeEligible.length, componentEligible: componentEligible.length },
+          evidenceCheck,
+        })
+      }
+      const candidateEvent = (id) => scopeEligible.find((c) => c.eventId === id)
+      const returnedDigestsChanged = async (resp) => {
+        for (const item of resp.items) {
+          const ev = candidateEvent(item.id)
+          if (!ev) return true
+          try {
+            const root = path.resolve(VAULT)
+            const abs = path.resolve(root, ev.path)
+            if (abs !== root && !abs.startsWith(root + path.sep)) return true
+            const text = await fsp.readFile(abs, 'utf8')
+            const digest = crypto.createHash('sha256').update(text).digest('hex')
+            if (digest !== ev.digest) return true
+          } catch { return true }
+        }
+        return false
+      }
+
+      let response = buildAnswer()
+      // 返回候选复核修订摘要：同长度同时间戳改写可能骗过粗粒度新鲜度，命中不一致即重建一次。
+      if (response.items.length && await returnedDigestsChanged(response)) {
+        await idx.build()
+        const db2 = new DatabaseSync(DB, { readOnly: true })
+        const reloaded = loadCaseEvents(db2, { statuses: ['approved'], validity: 'active' })
+        db2.close()
+        scopeEligible = reloaded.filter((c) => c.scope.some((tag) => args.scope.includes(tag)))
+        componentEligible = scopeEligible.filter((c) => c.component === args.component)
+        response = buildAnswer()
+        if (response.items.length && await returnedDigestsChanged(response)) {
+          return caseError('stale_case_index', '候选卡片在读取时发生变化，重建后仍无法核对摘要')
+        }
+      }
+      const text = JSON.stringify(response)
+      return { content: [{ type: 'text', text }], structuredContent: response }
+    } catch (e) {
+      return caseError('case_query_failed', String(e?.message || e))
+    }
+  }
+
   if (name === 'memory_update') {
     const rel = String(args.path || '').trim()
     if (!rel) return { content: [{ type: 'text', text: '（缺少 path）' }], isError: true }
@@ -648,7 +811,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       d.close()
     } catch { /* 旧索引没有 meta 表时退化为「不缓存版本」 */ }
     const rcacheKey = [q, JSON.stringify(scope || []), limit, fetchN, useRerank ? 1 : 0, includeDeleted ? 1 : 0, idxVersion].join('\u0001')
-    if (RCACHE_ON) {
+    if (RCACHE_ON && !fresh.stale) {
       const hit = resultCache.get(rcacheKey)
       if (hit && Date.now() - hit.at < RCACHE_TTL_MS) {
         resultHits += 1
@@ -771,7 +934,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const entries = []
       out.forEach((h, i) => {
         const cur = cardMeta.get(h.path)
-        ;(h.cardAtoms || []).filter((a) => a.nature !== 'body').slice(0, 6).forEach((a, j) => {
+        ;(h.cardAtoms || []).filter((a) => ['boundary', 'fact', 'state', 'preference'].includes(a.nature)).slice(0, 6).forEach((a, j) => {
           if (a.fact_key) entries.push({ i, j, key: a.fact_key, text: a.text, path: h.path, mtime: cur?.mtime })
         })
       })
@@ -788,18 +951,32 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       // 纯 BM25 直接返回命中原子，混合检索才带 hitAtoms。
       const hits = h.hitAtoms ?? (h.nature ? [{ nature: h.nature, text: h.text }] : [])
       const bodyHits = hits.filter((a) => a.nature === 'body').map((a) => a.text)
-      const CLAIM_NATURES = new Set(['fact', 'boundary', 'plan', 'state', 'preference'])
+      const CLAIM_NATURES = new Set(['fact', 'boundary', 'state', 'preference'])
       const claimHits = hits.filter((a) => CLAIM_NATURES.has(a.nature)).map((a) => a.text)
-      const titleOnly = hits.length > 0 && !bodyHits.length && !claimHits.length
+      const planHits = hits.filter((a) => a.nature === 'plan').map((a) => a.text)
+      const evidenceHits = claimHits.length ? claimHits : bodyHits
+      const titleOnly = hits.length > 0 && !bodyHits.length && !claimHits.length && !planHits.length
       // 「依据」优先给该卡的完整判断链（cardAtoms 已按 boundary→fact→state→plan 排好），
       // 而不是只给命中那一条。2026-11-21：后者会让读者拿到五张卡各一条互不相关的碎片，
       // 无法据此形成判断；而同一张卡的原子本就来自同一次经历，按 nature 排好即是一条判断链。
       // 每条前缀标注 nature，让读者知道哪条是坑/约束、哪条是前提、哪条是待办。
       const NATURE_TAG = { boundary: '坑', fact: '事实', state: '现状', plan: '待办', preference: '偏好', body: '正文' }
-      const chain = (h.cardAtoms || []).filter((a) => a.nature !== 'body').slice(0, 6)
-      const show = (claimHits.length ? claimHits : bodyHits).slice(0, 2)
+      const chain = (h.cardAtoms || []).filter((a) => CLAIM_NATURES.has(a.nature)).slice(0, 6)
+      const chainPlans = (h.cardAtoms || []).filter((a) => a.nature === 'plan').slice(0, 3)
+      const show = evidenceHits.slice(0, 2)
       let hitLine
-      if (chain.length > 1) {
+      if (titleOnly) {
+        // 只有标题命中：标题里有这个词不代表内容相关。明确标注，并给一段卡内代表内容
+        // 供判断「值不值得读全文」，但必须说清它不是命中片段——否则会被当成依据误用。
+        // 必须在判断链之前拦截：多原子卡在「仅标题命中」时也不能把整卡判断链当依据展示。
+        const fallback = h.nature === 'title' ? '' : String(h.text || '').slice(0, 140)
+        hitLine = fallback
+          ? `\n依据：（仅标题匹配，以下为卡内代表内容、非命中片段，确认请用 memory_get）${fallback}`
+          : `\n依据：（仅标题匹配，无实质判断可引用——需确认请用 memory_get 读全文）`
+      } else if (!evidenceHits.length && planHits.length) {
+        // 命中的只是待办/计划：不能把同卡其他判断链当成本次查询的依据展示。
+        hitLine = `\n线索（待办/计划，未执行，不能作为已发生结果或依据）：${planHits.map((t) => t.slice(0, 150)).join(' ／ ')}`
+      } else if (chain.length > 1) {
         hitLine = '\n依据（判断链）：' + chain.map((a, j) => {
           const sc = slotConflicts.get(`${i}:${j}`)
           const note = sc ? ` ｜ ⚠ 同槽位另有更新表述：${sc.path}（${sc.date}）` : ''
@@ -807,15 +984,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         }).join('')
       } else if (show.length) {
         hitLine = `\n依据：${show.map((t) => t.slice(0, 180)).join(' ／ ')}`
-      } else if (titleOnly) {
-        // 只有标题命中：标题里有这个词不代表内容相关。明确标注，并给一段卡内代表内容
-        // 供判断「值不值得读全文」，但必须说清它不是命中片段——否则会被当成依据误用。
-        const fallback = h.nature === 'title' ? '' : String(h.text || '').slice(0, 140)
-        hitLine = fallback
-          ? `\n依据：（仅标题匹配，以下为卡内代表内容、非命中片段，确认请用 memory_get）${fallback}`
-          : `\n依据：（仅标题匹配，无实质判断可引用——需确认请用 memory_get 读全文）`
+      } else if (planHits.length) {
+        hitLine = `\n线索（待办/计划，未执行，不能作为已发生结果或依据）：${planHits.map((t) => t.slice(0, 150)).join(' ／ ')}`
       } else {
         hitLine = `\n依据：${(h.text || '').slice(0, 180)}`
+      }
+      // 同一张卡里的待办/计划单独列在依据之外，避免被读者当成已验证结果。
+      if (!titleOnly) {
+        const plans = [...new Set([...planHits, ...chainPlans.map((a) => a.text)])].slice(0, 3)
+        const alreadyPlanClue = !evidenceHits.length && planHits.length > 0
+        if (plans.length && !alreadyPlanClue) {
+          hitLine += `\n待办/计划（未执行，非依据）：${plans.map((t) => String(t).slice(0, 150)).join(' ／ ')}`
+        }
       }
       const m = cardMeta.get(h.path)
       const day = m?.mtime ? new Date(m.mtime).toISOString().slice(0, 10) : ''
@@ -864,7 +1044,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const dbn = new DatabaseSync(DB, { readOnly: true })
         const { clause, args } = scopeFilter(dbn, scope)
         const rows = dbn.prepare(
-          `SELECT title, path FROM cards c WHERE instr(path, ?) = 1 AND COALESCE(status,'') != 'deleted'${clause} ORDER BY mtime DESC LIMIT 12`,
+          `SELECT title, path FROM cards c WHERE instr(path, ?) = 1 AND COALESCE(status,'') != 'deleted'${clause}
+           AND EXISTS (SELECT 1 FROM atoms a WHERE a.card_id = c.id AND a.active = 1 AND a.nature != 'title')
+           ORDER BY mtime DESC LIMIT 12`,
         ).all(topDir + '/', ...args)
         dbn.close()
         const extra = rows.filter((r) => !got.has(r.path)).slice(0, 3)
@@ -879,7 +1061,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         text: `检索到 ${out.length} 条（模式：${mode}｜${PROFILE.name}档·${QUERY_ROUTING ? (concept ? '概念名' : '描述性') : '统一'}·标题权×${titleW}，${ms}ms${notes.length ? '；' + notes.join('；') : ''}）：\n\n${lines.join('\n\n')}`,
       }],
     }
-    if (RCACHE_ON) {
+    if (RCACHE_ON && !fresh.stale) {
       resultCache.set(rcacheKey, { at: Date.now(), text: payload.content[0].text })
       if (resultCache.size > RCACHE_MAX) resultCache.delete(resultCache.keys().next().value)
     }

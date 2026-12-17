@@ -1,6 +1,6 @@
 {
   "name": "memory-kb2",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "description": "MCP 记忆库：BM25 + 语义向量 + RRF 融合的本地知识库检索服务",
   "type": "module",
   "main": "./src/server.mjs",
@@ -14,7 +14,7 @@
     "stats": "node bin/memory-kb2.mjs stats",
     "selfcheck": "node bin/memory-kb2.mjs selfcheck",
     "serve": "node bin/memory-kb2.mjs serve",
-    "test": "node scripts/smoke.mjs && node scripts/test-slot-conflict.mjs && node scripts/test-sync.mjs && node scripts/test-personal.mjs",
+    "test": "node scripts/smoke.mjs && node scripts/test-slot-conflict.mjs && node scripts/test-sync.mjs && node scripts/test-personal.mjs && node scripts/test-card-validity.mjs && node scripts/test-cases.mjs && node scripts/test-mcp-cases.mjs",
     "test:mcp": "node scripts/test-mcp-scope.mjs",
     "bench:personal": "node bench/eval-personal.mjs",
     "sync": "node bin/memory-kb2.mjs index --sync",

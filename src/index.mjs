@@ -31,6 +31,10 @@ import crypto from 'node:crypto'
 import { resolveVault, resolveDbPath, resolveStampPath, resolveIndexDir } from './paths.mjs'
 import { EMBED_MODEL, EMBED_DIM } from './constants.mjs'
 import { contentSignature, writeSig, readSig } from './freshness.mjs'
+import { ensureCaseTables, writeCaseProjection, dropCaseTables } from './case-index.mjs'
+
+/** 案例投影默认关闭；只有 MEM_CASES=1 时才建表/派生/暴露 memory_cases。 */
+const casesEnabled = () => process.env.MEM_CASES === '1'
 
 // 路径唯一真源见 src/paths.mjs（2026-11-20）。这里不再各自算默认值——
 // 原先本文件默认 ~/.memory-vault，与 server.mjs / sync-index.mjs 的默认值不同，
@@ -72,10 +76,11 @@ const TITLE_ROUTE_MIN_COV = Number(process.env.MEM_TITLE_ROUTE_MIN_COV || 0.3)
 // 一条都不匹配默认词表 —— 这就是法学库 385 万字正文零入索引的根因（2026-11-20 实测：
 // 941 卡只有 941 条 title 原子 + 7527 条 frontmatter 原子，b-/p- 前缀为 0）。
 // MEM_BODY_SECTIONS 逗号分隔，按库注入；不设则保持原词表，行为不变。
-const BODY_SECTIONS_RAW = (process.env.MEM_BODY_SECTIONS || '').trim()
-const BODY_SECTIONS = BODY_SECTIONS_RAW
-  ? new RegExp(`^(${BODY_SECTIONS_RAW.split(/[,，]/).map((x) => x.trim()).filter(Boolean).join('|')})`)
-  : /^(排障|要点|结论|教训|根因|现象|原因|解决|修复|验证|注意|背景|方案|对比|步骤)/
+// 默认词表写进 writeSettings，默认值变化时才能让旧索引触发重建（此前默认分支
+// 的 bodySections 记的是空串，改了默认词表也不会触发同步重建）。
+const DEFAULT_BODY_SECTIONS = '排障,要点,结论,教训,根因,现象,原因,解决,修复,验证,注意,背景,方案,对比,步骤,适用条件,适用,前提,边界,例外,撤回,更正,失效'
+const BODY_SECTIONS_RAW = (process.env.MEM_BODY_SECTIONS || DEFAULT_BODY_SECTIONS).trim()
+const BODY_SECTIONS = new RegExp(`^(${BODY_SECTIONS_RAW.split(/[,，]/).map((x) => x.trim()).filter(Boolean).join('|')})`)
 const bodyMin = Number(process.env.MEM_BODY_MIN)
 const BODY_MIN = Number.isSafeInteger(bodyMin) && bodyMin > 0 ? bodyMin : 30
 const BODY_MAX = Number(process.env.MEM_BODY_MAX) || 400
@@ -119,10 +124,11 @@ export function writeSettings() {
     embedModel: EMBED_MODEL,
     embedDim: EMBED_DIM,
     formatVersion: 2,
-    parserVersion: 2, // CRLF 原子、更新记录、完整 scope 标签
+    parserVersion: 3, // CRLF 原子、更新记录、完整 scope 标签、失效同文与适用条件
     bodySections: BODY_SECTIONS_RAW,
     bodyMin: BODY_MIN,
     bodyMax: BODY_MAX,
+    cases: casesEnabled() ? '1' : '0',
     wholeBody: process.env.MEM_BODY_WHOLE === '1',
     stripWikilinks: STRIP_WIKILINKS,
   }
@@ -214,6 +220,7 @@ function parseCardFile(text) {
     title: scalar('title') || scalar('card'),
     kind: scalar('kind'),
     status: scalar('status') || 'pending',
+    submittedBy: scalar('submittedBy'),
     tags,
     scope,
     atoms,
@@ -238,8 +245,14 @@ async function walk(dir, base = dir, acc = []) {
  */
 function indexCardInto(stmts, rel, text, card, mtimeMs) {
   const { insCard, insAtom, insPost, insTag } = stmts
-  const counters = { cards: 0, atoms: 0, posts: 0 }
+  const counters = { cards: 0, atoms: 0, posts: 0, cid: '' }
+  // 同一张卡里被判失效的原子，正文中同文的那一句也不能再作为有效依据返回。
+  // 只按「同一张卡 + 规范化后同文」绑定，不按全局文本删除：别的卡里独立事件
+  // 出现同一句话仍然有效（撤回必须覆盖全部派生文本，但不能抹掉另一事件）。
+  const norm = (s) => String(s || '').replace(/^\s*[-*]\s+/, '').replace(/\s+/g, ' ').trim().replace(/[。．.!！?？;；]+$/, '')
+  const inactiveTexts = new Set(card.atoms.filter((a) => a.active === false && a.text).map((a) => norm(a.text)))
     const cid = crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12)
+    counters.cid = cid
     insCard.run(cid, rel, card.title, card.kind, card.status, mtimeMs, (card.scope || []).join(','))
     counters.cards++
     // 标题原子：标题是人/模型都认可的概括，单列一条保证可检索
@@ -284,7 +297,7 @@ function indexCardInto(stmts, rel, text, card, mtimeMs) {
         const seg = stripLinks(line.trim())
         if (!seg || (!inUpdate && (seg.length < BODY_MIN || seg.length > BODY_MAX))) continue
         const bid = 'b-' + crypto.createHash('sha1').update(rel + '|' + seg).digest('hex').slice(0, 10)
-        insAtom.run(bid, cid, seg, 'body', 'body', 1, '', 0.6, seg.length, null)
+        insAtom.run(bid, cid, seg, 'body', 'body', inactiveTexts.has(norm(seg)) ? 0 : 1, '', 0.6, seg.length, null)
         counters.atoms++
         if (!inUpdate) nBodyAtom++ // 普通卡追加更新后仍需走正文兜底
         for (const [tok, tf] of tokenize(seg)) { insPost.run(tok, bid, tf); counters.posts++ }
@@ -315,7 +328,7 @@ function indexCardInto(stmts, rel, text, card, mtimeMs) {
         const seg = stripLinks(para.replace(/^#{1,6}\s+.*$/gm, ' ').replace(/\s+/g, ' ').trim())
         if (seg.length < BODY_MIN || seg.length > maxLen) continue
         const bid = 'p-' + crypto.createHash('sha1').update(rel + '|' + seg).digest('hex').slice(0, 10)
-        insAtom.run(bid, cid, seg, 'body', 'body', 1, '', 0.6, seg.length, null)
+        insAtom.run(bid, cid, seg, 'body', 'body', inactiveTexts.has(norm(seg)) ? 0 : 1, '', 0.6, seg.length, null)
         counters.atoms++
         for (const [tok, tf] of tokenize(seg)) { insPost.run(tok, bid, tf); counters.posts++ }
       }
@@ -387,6 +400,7 @@ async function rebuildTables(db, files) {
   const insTag = db.prepare('INSERT OR REPLACE INTO atom_tags VALUES (?,?)')
 
   let nCards = 0, nAtoms = 0, nPost = 0
+  const caseRecords = []
   for (const rel of files) {
     const text = await fs.readFile(path.join(VAULT, rel), 'utf8')
     const card = parseCardFile(text)
@@ -394,12 +408,18 @@ async function rebuildTables(db, files) {
     const st = await fs.stat(path.join(VAULT, rel))
     const c = indexCardInto({ insCard, insAtom, insPost, insTag }, rel, text, card, st.mtimeMs)
     nCards += c.cards; nAtoms += c.atoms; nPost += c.posts
+    if (casesEnabled() && text.includes('kb2_case')) caseRecords.push({ rel, cid: c.cid, text, card })
   }
   db.exec('CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)')
   const avg = updateStatistics(db)
   // 写入设置：这份索引是「用哪套 tokenizer / 哪个向量空间」建出来的。空库/首次建库
   // 一定会走到这里，因此不存在「没有登记就查询」的正常路径。
   db.prepare('INSERT OR REPLACE INTO meta VALUES (?,?)').run('write_settings', JSON.stringify(writeSettings()))
+  if (casesEnabled()) {
+    const cp = writeCaseProjection(db, caseRecords)
+    return { nCards, nAtoms, nPost, avg, nCases: cp.nEvents }
+  }
+  try { dropCaseTables(db) } catch { /* 旧库没有案例表 */ }
   return { nCards, nAtoms, nPost, avg }
 }
 
@@ -480,6 +500,14 @@ export async function sync({ force = false, dryRun = false } = {}) {
     if (db.isOpen !== false) db.close()
     throw error
   }
+  if (casesEnabled()) {
+    const hasTable = db.prepare("SELECT COUNT(*) c FROM sqlite_master WHERE type='table' AND name='case_events'").get()?.c > 0
+    if (!hasTable) {
+      db.close()
+      const r = await build()
+      return { ...stat, added: r.nCards, nCards: r.nCards, nAtoms: r.nAtoms, nPost: r.nPost, avg: r.avg, ms: Date.now() - t0, fullBuild: true, rebuiltReason: 'case-tables-missing' }
+    }
+  }
   const indexed = new Map()
   for (const r of db.prepare('SELECT path, mtime FROM cards').all()) indexed.set(r.path, Number(r.mtime) || 0)
 
@@ -510,6 +538,25 @@ export async function sync({ force = false, dryRun = false } = {}) {
     return { ...stat, added: toAdd.length, deleted: toDelete.length, ms: Date.now() - t0, dryRun: true }
   }
 
+  const cidOf = (rel) => crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12)
+  // 案例投影随卡片变更增量刷新：读「旧案例卡 + 本次增改卡 − 删卡」。
+  let caseRecords = null
+  if (casesEnabled()) {
+    let prevPaths = []
+    try { prevPaths = db.prepare('SELECT DISTINCT path FROM case_events').all().map((r) => r.path) } catch {}
+    const paths = new Set([...prevPaths, ...toAdd.map(([rel]) => rel)])
+    for (const rel of toDelete) paths.delete(rel)
+    caseRecords = []
+    for (const rel of paths) {
+      if (!disk.has(rel)) continue
+      const text = await fs.readFile(path.join(VAULT, rel), 'utf8')
+      if (!text.includes('kb2_case')) continue
+      const card = parseCardFile(text)
+      if (!card) continue
+      caseRecords.push({ rel, cid: cidOf(rel), text, card })
+    }
+  }
+
   const insCard = db.prepare('INSERT OR REPLACE INTO cards (id,path,title,kind,status,mtime,scope) VALUES (?,?,?,?,?,?,?)')
   const insAtom = db.prepare('INSERT OR REPLACE INTO atoms VALUES (?,?,?,?,?,?,?,?,?,?)')
   const insPost = db.prepare('INSERT OR REPLACE INTO postings VALUES (?,?,?)')
@@ -520,8 +567,6 @@ export async function sync({ force = false, dryRun = false } = {}) {
   const delTags = db.prepare('DELETE FROM atom_tags WHERE atom_id IN (SELECT id FROM atoms WHERE card_id=?)')
   const delAtoms = db.prepare('DELETE FROM atoms WHERE card_id=?')
   const delCard = db.prepare('DELETE FROM cards WHERE id=?')
-
-  const cidOf = (rel) => crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12)
 
   let nAtoms = 0, nPost = 0
   let avg
@@ -543,6 +588,10 @@ export async function sync({ force = false, dryRun = false } = {}) {
       stat.deleted++
     }
     avg = updateStatistics(db)
+    if (casesEnabled()) {
+      ensureCaseTables(db)
+      writeCaseProjection(db, caseRecords || [])
+    }
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
@@ -597,19 +646,25 @@ function cardMetadata(db, ids) {
   return new Map(rows.map((row) => [row.id, row]))
 }
 
-export function query(q, { limit = 10, minScore = 0, includeDeleted = false, activeOnly = !includeDeleted, titleW = TITLE_W, k1 = K1, b = B, titlePrior = TITLE_PRIOR, scope = null } = {}) {
+export function query(q, { limit = 10, minScore = 0, includeDeleted = false, activeOnly = !includeDeleted, titleW = TITLE_W, k1 = K1, b = B, titlePrior = TITLE_PRIOR, scope = null, allowedCards = null } = {}) {
   const { db, avgdl, N } = openIndex()
   const terms = [...tokenize(q).keys()]
   if (!terms.length) { db.close(); return { ranked: [], stats: { terms: 0 } } }
   const ph = terms.map(() => '?').join(',')
   const { clause: scopeClause, args: scopeArgs } = scopeFilter(db, scope)
+  const allowed = allowedCards === null || allowedCards === undefined ? null : [...allowedCards].map(String)
+  if (allowed && !allowed.length) {
+    db.close()
+    return { ranked: [], stats: { terms: terms.length, candidateAtoms: 0, N } }
+  }
+  const allowedClause = allowed ? ' AND a.card_id IN (SELECT value FROM json_each(?))' : ''
   const rows = db.prepare(`
     SELECT p.token, p.tf, p.atom_id, a.card_id, a.text, a.len, a.nature
     FROM postings p JOIN atoms a ON a.id = p.atom_id
       LEFT JOIN cards c ON c.id = a.card_id
     WHERE p.token IN (${ph}) ${activeOnly ? 'AND a.active = 1' : ''}
-      ${includeDeleted ? '' : "AND COALESCE(c.status,'') != 'deleted'"}${scopeClause}
-  `).all(...terms, ...scopeArgs)
+      ${includeDeleted ? '' : "AND COALESCE(c.status,'') != 'deleted'"}${scopeClause}${allowedClause}
+  `).all(...terms, ...scopeArgs, ...(allowed ? [JSON.stringify(allowed)] : []))
   const df = db.prepare(`SELECT token, COUNT(DISTINCT atom_id) df FROM postings WHERE token IN (${ph}) GROUP BY token`).all(...terms)
   const dfMap = new Map(df.map((r) => [r.token, r.df]))
   const idf = (t) => Math.log((N - (dfMap.get(t) || 0) + 0.5) / ((dfMap.get(t) || 0) + 0.5) + 1)
@@ -823,11 +878,11 @@ export function classifyQuery(q) {
   return tech ? 'tech' : 'semantic'
 }
 
-export function hybridQuery(q, { limit = 5, qvec = null, k = 60, weights = null, titleW = TITLE_W, k1 = K1, b = B, includeDeleted = false, bm25Query = null, scope = null } = {}) {
+export function hybridQuery(q, { limit = 5, qvec = null, k = 60, weights = null, titleW = TITLE_W, k1 = K1, b = B, includeDeleted = false, bm25Query = null, scope = null, allowedCards = null } = {}) {
   // bm25Query：抽取式改写只作用在词法这一路，向量路仍用原 query。
   // 理由：改写会引入原句没有的词，拿它去算 embedding 等于让改写污染语义检索；
   // 而 BM25 本来就是词面匹配，别名扩展（k8s → kubernetes）正是它需要的。
-  const bm = query(bm25Query || q, { limit: 200, includeDeleted, titleW, k1, b, scope })
+  const bm = query(bm25Query || q, { limit: 200, includeDeleted, titleW, k1, b, scope, allowedCards })
   const lists = [bm.ranked.map((h) => ({ cardId: h.cardId }))]
   // 记录每张卡命中的原子，供输出层展示「为什么匹配」。
   const hitsByCard = new Map()
@@ -844,10 +899,12 @@ export function hybridQuery(q, { limit = 5, qvec = null, k = 60, weights = null,
       // 先排除已删、失效、过期及范围外的原子，避免它们耗尽前 200 个名额。
       const db = new DatabaseSync(DB_PATH, { readOnly: true })
       const { clause, args } = scopeFilter(db, scope)
+      const allowed = allowedCards === null || allowedCards === undefined ? null : [...allowedCards].map(String)
+      const allowedClause = allowed ? ' AND a.card_id IN (SELECT value FROM json_each(?))' : ''
       const rows = db.prepare(`
         SELECT a.id, a.card_id FROM atoms a JOIN cards c ON c.id = a.card_id
-        WHERE 1=1 ${includeDeleted ? '' : "AND a.active = 1 AND COALESCE(c.status,'') != 'deleted'"}${clause}
-      `).all(...args)
+        WHERE 1=1 ${includeDeleted ? '' : "AND a.active = 1 AND COALESCE(c.status,'') != 'deleted'"}${clause}${allowedClause}
+      `).all(...args, ...(allowed ? [JSON.stringify(allowed)] : []))
       db.close()
       const atomCard = new Map(rows.map((r) => [r.id, r.card_id]))
       const hits = vectorTopK(qvec, v, 200, atomCard)
