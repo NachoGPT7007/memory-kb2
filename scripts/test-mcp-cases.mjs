@@ -81,7 +81,7 @@ try {
   try {
     const names = (await off.listTools()).tools.map((t) => t.name)
     assert.equal(names.includes('memory_cases'), false)
-    assert.deepEqual(names.sort(), ['memory_get', 'memory_map', 'memory_search', 'memory_stats', 'memory_update'])
+    assert.deepEqual(names.sort(), ['memory_capture', 'memory_get', 'memory_map', 'memory_search', 'memory_stats', 'memory_update'])
     const res = await call(off, 'memory_cases', { symptom: '模型网关请求失败', component: 'gateway', scope: ['domain:engineering'], observed: {}, budget: 3 })
     assert.equal(res.isError, true)
   } finally { await off.close() }

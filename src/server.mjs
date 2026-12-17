@@ -30,6 +30,8 @@ import { validateRequest } from './case-codec.mjs'
 import { loadCaseEvents } from './case-index.mjs'
 import { answerCases } from './case-retrieval.mjs'
 import { loadTrustedProbes } from './case-probe.mjs'
+import { runStandaloneCapture } from './capture/capture-run.js'
+import { captureStructuredCase, captureArgsMode } from './capture/case-capture.js'
 
 const PACKAGE = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 
@@ -480,6 +482,20 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: 'memory_capture',
+      description:
+        '写入一条记忆：text 走沉淀管线（可蒸馏/降级原文卡，默认落 pending）；case 提交结构化工程排障案例（与 text 互斥，强制 pending）。source 记录来源。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: '要沉淀的对话/知识文本；与 case 互斥' },
+          case: { type: 'object', description: '结构化案例对象；与 text 互斥' },
+          expected_revision: { type: 'integer', description: 'case 更新时的期望修订号' },
+          source: { type: 'string', description: '来源标记，如 dsh / codex-engineering' },
+        },
+      },
+    },
+    {
       name: 'memory_map',
       description:
         '记忆库地图：按目录列出卡片标题与路径，让你在检索前知道「库里到底有什么」。'
@@ -522,6 +538,29 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const { name, arguments: args = {} } = req.params
+
+  if (name === 'memory_capture') {
+    const mode = captureArgsMode(args)
+    if (mode === 'both') return { content: [{ type: 'text', text: JSON.stringify({ ok: false, action: 'skipped', reason: 'text_and_case_exclusive' }) }] }
+    const source = String(args?.source || 'mcp')
+    if (mode === 'case') {
+      if (typeof args?.case !== 'object' || Array.isArray(args.case)) {
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: false, action: 'skipped', reason: 'invalid_case', errors: ['case 必须是对象'] }) }] }
+      }
+      const out = await captureStructuredCase(VAULT, args.case, {
+        source,
+        expectedRevision: args?.expected_revision,
+        evidenceDir: process.env.MEM_CASE_EVIDENCE_DIR || '',
+      })
+      return { content: [{ type: 'text', text: JSON.stringify(out) }], ...(out.ok || out.action !== 'failed' ? {} : { isError: true }) }
+    }
+    if (mode === 'none' && typeof args?.text !== 'string') {
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: false, action: 'skipped', reason: 'missing_text_or_case' }) }] }
+    }
+    const out = await runStandaloneCapture(VAULT, String(args?.text || ''), { source })
+    if (!out.ok && out.action === 'failed') return { content: [{ type: 'text', text: `沉淀失败：${out.reason}` }], isError: true }
+    return { content: [{ type: 'text', text: JSON.stringify(out) }] }
+  }
 
   if (name === 'memory_map') {
     const dir = String(args.dir || '').trim().replace(/^\/+|\/+$/g, '')
