@@ -22,7 +22,7 @@ kb2 将记忆分成两层：
 - **Markdown 卡片是真源**：人和 Agent 都能阅读、修改、版本管理。
 - **索引只是可重建的派生物**：SQLite 倒排与可选向量服务于检索，可以随时从卡片重建。
 
-它也不只提供一个「黑盒搜索框」。`memory_map` 让 Agent 先知道库里有什么，`memory_search` 定位候选，`memory_get` 读取完整卡片，`memory_update` 修正过时结论，`memory_stats` 检查运行状态。这五件事构成一个最小但完整的知识库工作流。
+它也不只提供一个「黑盒搜索框」。`memory_map` 让 Agent 先知道库里有什么，`memory_search` 定位候选，`memory_get` 读取完整卡片，`memory_update` 修正过时结论，`memory_capture` 显式提交新记忆或结构化排障案例，`memory_stats` 检查运行状态。六个默认工具构成知识库的读写工作流；另可按需开启只读案例对照 `memory_cases`。
 
 项目的设计与参数来自多轮控制变量实验，包括被推翻的结论。为什么某些看似合理的优化最终没有采用，见 [ORIGIN](./docs/ORIGIN.md)、[DEBUG-LOG](./docs/DEBUG-LOG.md) 和 [EXPERIMENT-2026-11-20](./docs/EXPERIMENT-2026-11-20.md)。
 
@@ -41,7 +41,7 @@ kb2 将记忆分成两层：
 
 ### Agent 工作流
 
-- **五个 MCP 工具**：搜索、全库地图、整卡读取、卡片更新、状态检查。
+- **六个默认 MCP 工具**：搜索、全库地图、整卡读取、卡片更新、显式沉淀、状态检查；`MEM_CASES=1` 可额外开启只读案例对照。
 - **可分步探索**：搜索结果带路径、更新日期、异常状态、命中结论和同目录下一跳提示；Agent 可以自行继续 `map → search → get`，不需要服务端内部再调用一个 LLM。
 - **弱匹配提示**：向量可用时，以查询与全库原子的最大余弦相似度识别低相关内容；只提示，不伪造「绝对无结果」，也不改变排序。
 - **读取反馈**：`memory_get` 的真实读取记录会给后续检索一个默认很弱的对数加成；`MEM_FEEDBACK_BOOST=0` 可关闭。
@@ -69,7 +69,8 @@ flowchart TB
   end
 
   subgraph SERVICE["服务层 · src/server.mjs"]
-    TOOLS["五个 MCP 工具<br/>search · map · get · update · stats"]
+    TOOLS["六个默认 MCP 工具<br/>search · map · get · update · capture · stats"]
+    CASES["可选 memory_cases<br/>历史案例对照（只读）"]
     GUARD["Profile · 两级缓存 · 新鲜度检查<br/>弱匹配提示 · 上下文组装"]
   end
 
@@ -89,7 +90,9 @@ flowchart TB
   CLI --> RETRIEVAL
   VAULT --> INDEXER --> SQLITE --> RETRIEVAL
   TOOLS -->|"map / stats"| SQLITE
-  TOOLS -->|"get / update"| VAULT
+  TOOLS -->|"get / update / capture"| VAULT
+  MCP -.->|"MEM_CASES=1"| CASES
+  CASES -->|"读取历史案例"| VAULT
   GUARD -.->|"索引落后时后台触发"| SYNC
   SYNC --> INDEXER
   SYNC -.->|"只补缺失向量"| API
@@ -98,7 +101,7 @@ flowchart TB
   RETRIEVAL -.->|"可选精排"| API
 ```
 
-关键边界：**卡片不是 SQLite 的缓存，SQLite 才是卡片的派生索引。** `memory_update` 修改的是 Markdown；后续同步再更新索引。`memory_map` 与 `memory_get` 是只读工具，只有 `memory_update` 会修改卡片。
+关键边界：**卡片不是 SQLite 的缓存，SQLite 才是卡片的派生索引。** `memory_update` 修正已有 Markdown 卡片，`memory_capture` 显式提交新记忆或案例；后续同步再更新索引。`memory_map`、`memory_get`、`memory_search`、`memory_stats` 与可选的 `memory_cases` 不修改卡片正文（读取反馈等运行状态仍可能更新）。
 
 ### 数据流：从卡片到结果
 
@@ -159,7 +162,13 @@ flowchart TB
 | `memory_map` | `dir`、`budget`、`include_deleted` | 按目录列出卡片标题、路径和日期；超出字符预算时明确截断 |
 | `memory_get` | `path` | 读取整张卡；限制路径必须位于 vault 内，并记录一次真实读取反馈 |
 | `memory_update` | `path`、`text`、`close_atom` | 追加带日期的修正记录，或将指定 atom 标记为失效 |
+| `memory_capture` | `text` 或 `case`（互斥）、`source`、`expected_revision`（案例修订） | 显式沉淀文本（可蒸馏或降级为原文卡），或提交结构化工程排障案例；默认待审核，结构化案例强制 `pending` |
 | `memory_stats` | 无 | 查看卡数、原子数、模型/API 状态、缓存命中率、降级原因和索引新鲜度 |
+| `memory_cases`（可选） | `symptom`、`component`、`scope`、`observed`、`budget` | 按症状、组件及已有观测只读对照历史案例，返回条件匹配、缺失、冲突、证据及下一步只读检查建议；不确定当前根因，也不执行修复 |
+
+`memory_capture` 的 `text` 与 `case` 必须二选一。文本默认预筛最短为 120 字符；有配置的沉淀模型时可蒸馏，没有模型或蒸馏失败时可降级为原文卡，仍可能因预筛等条件跳过。文本卡默认 `pending`（审核配置可以覆盖）；结构化案例强制 `pending`，修订受版本检查和幂等约束。提交前应先进行必要的脱敏，不要把凭据、私有会话或未经验证的结论交给沉淀管线。可选沉淀模型使用 `MEMORY_LLM_BASE_URL`、`MEMORY_LLM_KEY`、`MEMORY_LLM_MODEL` 配置，这与检索用的 embedding / rerank 不是同一组设置。
+
+`memory_cases` 默认不注册，需在 MCP 服务启动前设置 `MEM_CASES=1`。其 `scope` 为显式标签数组（1–8 项），`observed` 为已知观测键值对象，`budget` 为 1–5；不能用它代替当前证据验证或通用检索。
 
 `scope` 是**检索过滤条件，不是权限系统**。它不会自动从 cwd 或问题文本推断，也不提供用户认证、租户隔离或加密。
 
@@ -171,8 +180,11 @@ flowchart TB
 
 要求 **Node.js ≥ 22**，因为索引层使用内置 `node:sqlite`。
 
+下文描述当前 `main` 源码，并不保证 npm 上的 `latest` 同步。当前源码版本见 [`package.json`](./package.json)；安装前用 `npm view memory-kb2 version` 查看已发布版本。若二者不同，要使用 `memory_capture` 等当前源码能力，请按源码路径运行，而不是假定旧发行包已包含新接口。
+
 ```bash
-npm install -g memory-kb2    # 已发布版本的功能以对应版本为准
+npm view memory-kb2 version
+npm install -g memory-kb2    # 安装 npm 已发布版本
 ```
 
 从仓库运行：
@@ -182,6 +194,8 @@ git clone https://github.com/NachoGPT7007/memory-kb2.git
 cd memory-kb2
 npm install
 ```
+
+需要把当前源码作为安装包使用时，可以在源码目录运行 `npm pack`，再用 `npm install -g ./<npm pack 输出的 tgz 文件名>` 安装本地包。打包不等于发布到 npm。
 
 ### 2. 准备 vault
 
@@ -230,6 +244,8 @@ BM25 分数没有固定上界，向量相似度与它的分数尺度不同。RRF
   }
 }
 ```
+
+上面的 `memory-kb2` 命令来自全局安装。若只克隆了源码，在 MCP 配置中改用 `"command": "node"` 和 `"args": ["/absolute/path/to/memory-kb2/bin/memory-kb2.mjs", "serve"]`，避免误调用旧发行包。需要可选案例工具时，在该服务的 `env` 中添加 `"MEM_CASES": "1"`，然后重启服务。
 
 **建议始终显式设置 `MEM_VAULT`。** 未设置时各入口走同一套解析顺序（2026-11-24 统一；此前 CLI 与 MCP 的兜底并不相同，属文档与实现同时过期）：
 
@@ -346,7 +362,7 @@ memory-kb2 selfcheck
 | 代码检索 | `kind: code` 已修复函数被切碎的问题，并在 RepoEval 打平 BM25 基线；但它仍不是源码索引器，也不能替代 grep / 代码专用 RAG |
 | 多用户服务 | 没有认证、权限模型和租户隔离；scope 只是过滤，不是安全边界 |
 | 高并发写入 | SQLite 索引采用整体重建，向量做增量补齐；不是多写者数据库 |
-| 自动沉淀对话 | 本仓库提供检索与显式 `memory_update`，不负责从对话自动抽取卡片；DSH 侧沉淀属于独立集成层 |
+| 自动监听与沉淀对话 | 本仓库提供检索、显式 `memory_update` 与显式 `memory_capture`；不会自动监听会话或采集聊天。调用时机由客户端 / 独立集成层决定 |
 | 服务端自主多跳推理 | 当前提供分步探索原语，但问题分解、多轮验证由调用方 Agent 完成 |
 | 图文与多模态 | 只索引文本 |
 
@@ -361,9 +377,9 @@ kb2 的检索引擎和 MCP 服务不依赖 DSH，任何支持 MCP stdio 的客�
 > 需要重新激活**。这不是 kb2 的故障，是 DSH 的上下文管理机制。不想依赖 MCP 时，
 > CLI（`memory-kb2 search "..."`）永远可用，且每次读最新索引。
 
-DSH 生态中的 `dsh-armory/packages/dsh-memory-kb2` 是独立集成层，负责宿主装配与会话沉淀等能力；它不改变本仓库的检索内核。**本仓库本身不会监听会话，也不会自动把聊天内容写进 vault。**
+DSH 侧的 `dsh-memory-kb2` 是独立集成层，负责宿主装配、会话沉淀触发及审核等宿主能力。核心现在也提供可独立调用的 `memory_capture` 写入管线。**本仓库本身不会监听会话，也不会自动把聊天内容写进 vault。**
 
-集成层的演进与本次核对结果：
+以下为集成层的历史演进记录（不是当前独立核心的 API 清单）：
 
 | 时间 / 提交 | 状态 |
 |---|---|
@@ -373,7 +389,7 @@ DSH 生态中的 `dsh-armory/packages/dsh-memory-kb2` 是独立集成层，负�
 | 2026-11-20 `ec4825c` | 恢复插件；把失效的 `agent/turn-stopping` 监听改为 `session/event` 的 `turn/end`，并放宽 peer 依赖 |
 | 2026-11-20 `05c4604` | 改为任务级沉淀：连续空闲 `captureIdleMs`（默认 5 分钟）后处理整段任务；一次产出 0–3 张卡 |
 
-截至本次重写，集成层已有一张 `submittedBy: deepseek-harness` 的沉淀卡在生产 vault 落盘，说明写入链路已端到端通过。该卡的内容与沉淀质量仍属于个人数据，不在本 README 中展开。
+此前集成层曾完成写入链路验证；这些是历史记录，不代表当前任意客户端的沉淀质量已获验证。
 
 ---
 
@@ -382,7 +398,7 @@ DSH 生态中的 `dsh-armory/packages/dsh-memory-kb2` 是独立集成层，负�
 ### 已落地
 
 - 混合检索、三档 Profile、自适应候选池、归档过滤与内容去重
-- `map / search / get / update / stats` 五个 MCP 工具
+- `map / search / get / update / capture / stats` 六个默认 MCP 工具；可选只读 `memory_cases`
 - 显式 scope、可选别名扩展、法学正文词表注入
 - 查询向量缓存、索引版本感知的结果缓存
 - 弱匹配提示、同目录下一跳、真实读取反馈弱加成
@@ -412,6 +428,7 @@ memory-kb2/
 ├── src/
 │   ├── server.mjs              MCP 工具、Profile、缓存、同步触发、结果组装
 │   ├── index.mjs               卡片解析、原子化、BM25、向量召回、RRF
+│   ├── capture/                显式文本沉淀与结构化案例写入
 │   ├── embed-api.mjs           Embedding / Rerank HTTP 适配与错误状态
 │   └── alias-table.json        可选确定性别名表
 ├── scripts/
