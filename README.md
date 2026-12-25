@@ -91,8 +91,8 @@ flowchart TB
   VAULT --> INDEXER --> SQLITE --> RETRIEVAL
   TOOLS -->|"map / stats"| SQLITE
   TOOLS -->|"get / update / capture"| VAULT
-  MCP -.->|"MEM_CASES=1"| CASES
-  CASES -->|"读取历史案例"| VAULT
+  TOOLS -.->|"MEM_CASES=1 时注册"| CASES
+  CASES -->|"先 ensureFresh，再只读查询案例投影"| SQLITE
   GUARD -.->|"索引落后时后台触发"| SYNC
   SYNC --> INDEXER
   SYNC -.->|"只补缺失向量"| API
@@ -168,7 +168,7 @@ flowchart TB
 
 `memory_capture` 的 `text` 与 `case` 必须二选一。文本默认预筛最短为 120 字符；有配置的沉淀模型时可蒸馏，没有模型或蒸馏失败时可降级为原文卡，仍可能因预筛等条件跳过。文本卡默认 `pending`（审核配置可以覆盖）；结构化案例强制 `pending`，修订受版本检查和幂等约束。提交前应先进行必要的脱敏，不要把凭据、私有会话或未经验证的结论交给沉淀管线。可选沉淀模型使用 `MEMORY_LLM_BASE_URL`、`MEMORY_LLM_KEY`、`MEMORY_LLM_MODEL` 配置，这与检索用的 embedding / rerank 不是同一组设置。
 
-`memory_cases` 默认不注册，需在 MCP 服务启动前设置 `MEM_CASES=1`。其 `scope` 为显式标签数组（1–8 项），`observed` 为已知观测键值对象，`budget` 为 1–5；不能用它代替当前证据验证或通用检索。
+`memory_cases` 默认不注册，需在 MCP 服务启动前设置 `MEM_CASES=1`（且索引需用同一开关重建或同步以生成 `case_events` 投影表）。它只读 SQLite 中的案例投影而非直接读取 Markdown 原文，并且**只对照 `approved` 且 `validity: active` 的案例**——刚用 `memory_capture` 提交为 `pending` 的案例须审核通过后才会被它检索到。调用时五个参数均为必填：`scope` 为显式标签数组（1–8 项），`observed` 为已知观测键值对象（至多 16 项），`budget` 为整数 1–5；不能用它代替当前证据验证或通用检索。
 
 `scope` 是**检索过滤条件，不是权限系统**。它不会自动从 cwd 或问题文本推断，也不提供用户认证、租户隔离或加密。
 
