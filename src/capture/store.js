@@ -224,7 +224,7 @@ export function invalidateCardCache() {
 
 /**
  * 卡片列表（带进程内缓存）。
- * 原实现每次全量扫 vault —— vault 落在 慢速 9p 挂载时一次扫描约 1 秒，而面板每个页面
+ * 原实现每次全量扫 vault —— vault 落在慢速 9p 挂载时一次扫描约 1 秒，而面板每个页面
  * 都要付一次。这里缓存全量结果：不同 status 视图共享同一次扫描，TTL 内直接命中。
  */
 export async function listCards(root, { status } = {}) {
