@@ -36,7 +36,7 @@ const CONCURRENCY = Math.max(1, Number(val('--concurrency', 4)))
 // ---- LLM（与独立进程通道同一适配器） ----
 // 插件包位置用环境变量指定，默认按 DSH 生态的约定推断；不写死本机绝对路径。
 import os from 'node:os'
-const PLUGIN = process.env.MEM_PLUGIN_DIR || path.join(os.homedir(), '<插件仓库>', 'packages', 'dsh-memory-kb2')
+const PLUGIN = process.env.MEM_PLUGIN_DIR || path.join(os.homedir(), 'dsh-memory-kb2')
 const { createLlmFromEnv } = await import(path.join(PLUGIN, 'lib', 'llm-openai.js'))
 const { summarizeTurn } = await import(path.join(PLUGIN, 'lib', 'capture.js'))
 
