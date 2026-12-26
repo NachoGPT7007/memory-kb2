@@ -458,7 +458,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           limit: { type: 'number', description: '返回条数，默认 5，最大 20' },
           rerank: { type: 'boolean', description: '是否精排（默认 false：工程库实测 90% vs 92% 打平，但每次多 120–200ms；只在需要语义泛化时显式置 true）' },
           deep: { type: 'boolean', description: '深挖档：候选与重排扩到更深（默认按库规模自适应，571 卡→26 / 5413 卡→80，封顶 80），单次成本更高' },
-          include_deleted: { type: 'boolean', description: '是否包含已归档（status: deleted）的卡：默认 false（它们代表结论已不再成立）；查历史决策时置 true' },
+          include_deleted: { type: 'boolean', description: '是否包含已归档（status: deleted）或已历史化/放弃（change_state: historical/discarded）的卡：默认 false（它们不再作为当前依据）；查历史决策时置 true' },
           scope: {
             type: 'array', items: { type: 'string' },
             description: '按 scope 收窄，如 ["domain:code"]。卡片 frontmatter 的 scope 字段命中任一即保留；不传则完全不过滤（默认行为不变）',
@@ -958,7 +958,27 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         kind: (h.path || '').split('/')[0] || '',
       })),
     })
-    if (!out.length) return { content: [{ type: 'text', text: `记忆库中没有与「${q}」相关的内容。\n可以先用 memory_map 看库里有哪些主题与卡片，再换一种说法检索；或降低门槛（limit 调大 / include_deleted: true 查历史结论）。` }] }
+    if (!out.length) {
+      // 空结果可能是状态过滤挡下的（status: deleted / change_state: historical|discarded）。
+      // 不说明的话用户会以为记忆丢失；只说数量，不带出被隐藏卡的内容。
+      let hiddenCount = 0
+      try {
+        const probe = qvec
+          ? idx.hybridQuery(q, { limit: poolSize, qvec, titleW, includeDeleted: true, scope, bm25Query: bmQ }).ranked
+          : idx.query(bmQ, { limit: poolSize, includeDeleted: true, titleW, scope }).ranked
+        const paths = probe.slice(0, limit).map((h) => h.path).filter(Boolean)
+        if (paths.length) {
+          const dbx = new DatabaseSync(DB, { readOnly: true })
+          const phx = paths.map(() => '?').join(',')
+          hiddenCount = dbx.prepare(`SELECT COUNT(*) c FROM cards WHERE (COALESCE(status,'')='deleted' OR COALESCE(change_state,'') IN ('historical','discarded')) AND path IN (${phx})`).get(...paths).c
+          dbx.close()
+        }
+      } catch { /* 提示失败不影响结果 */ }
+      const text = hiddenCount > 0
+        ? `记忆库中没有与「${q}」相关的当前内容。另有 ${hiddenCount} 张已归档/已历史化匹配卡默认未返回（不再作为当前依据）；查历史加 include_deleted: true。\n可以先用 memory_map 看库里有哪些主题与卡片，再换一种说法检索。`
+        : `记忆库中没有与「${q}」相关的内容。\n可以先用 memory_map 看库里有哪些主题与卡片，再换一种说法检索；或降低门槛（limit 调大 / include_deleted: true 查历史结论）。`
+      return { content: [{ type: 'text', text }] }
+    }
     // 卡片元数据（mtime / status）：Agent 要判断「这张是不是我要的那张、还作不作数」，
     // 只给标题和一行片段不够。一次 SQL 批量取，不增加往返、不改排序。
     const cardMeta = new Map()
@@ -966,7 +986,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     try {
       const dbm = new DatabaseSync(DB, { readOnly: true })
       const phm = out.map(() => '?').join(',')
-      for (const r of dbm.prepare(`SELECT path, mtime, COALESCE(status,'') AS status FROM cards WHERE path IN (${phm})`).all(...out.map((h) => h.path))) cardMeta.set(r.path, r)
+      for (const r of dbm.prepare(`SELECT path, mtime, COALESCE(status,'') AS status, COALESCE(change_state,'') AS change_state, COALESCE(replaced_by,'') AS replaced_by FROM cards WHERE path IN (${phm})`).all(...out.map((h) => h.path))) cardMeta.set(r.path, r)
       // 同槽位冲突提示（2026-11-24）：某条原子带 fact_key 时，查同一槽位有没有
       // 「来自别的卡、mtime 更新、文本不同」的表述。只提示，不改排序/索引/卡片。
       // 判定逻辑与措辞理由见 src/slot-conflict.mjs 顶部注释。
@@ -1040,7 +1060,19 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const day = m?.mtime ? new Date(m.mtime).toISOString().slice(0, 10) : ''
       // 只在「非正常」状态时才标出来（deleted/rejected/pending），active/approved 是常态、不占位置
       const st = m?.status && !['active', 'approved'].includes(m.status) ? ` ｜ 状态：${m.status}` : ''
-      return `### ${i + 1}. ${h.title}${score}\n路径：${h.path}${day ? ` ｜ 更新：${day}` : ''}${st}${hitLine}`
+      // 卡片变更状态：current / 未标注是常态不占位；其余标注出来并给出含义，
+      // 让读者知道这张卡是「直接变更 / 前提变化 / 历史参考 / 已放弃」再决定是否当依据。
+      const STATE_NOTE = {
+        modified: '直接变更，核对现状',
+        transformed: '前提变化，核对适用条件',
+        historical: '历史参考，非当前依据',
+        discarded: '已放弃，不作依据',
+      }
+      const cs = m?.change_state && m.change_state !== 'current'
+        ? ` ｜ 变更状态：${m.change_state}${STATE_NOTE[m.change_state] ? `（${STATE_NOTE[m.change_state]}）` : ''}`
+        : ''
+      const rb = m?.replaced_by ? ` ｜ 已被取代：${m.replaced_by}` : ''
+      return `### ${i + 1}. ${h.title}${score}\n路径：${h.path}${day ? ` ｜ 更新：${day}` : ''}${st}${cs}${rb}${hitLine}`
     })
     // 归档卡提示（2026-11-14）：库里有 14.9% 的卡 status: deleted（结论已不再成立），默认不返回。
     // 用户查历史时「什么都搜不到」会以为记忆丢了，而卡其实在库里。只在名额没满时提一句，
@@ -1058,8 +1090,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const db2 = new DatabaseSync(DB, { readOnly: true })
           const ph2 = topPaths.map(() => '?').join(',')
           const del = db2.prepare(`SELECT COUNT(*) c FROM cards WHERE COALESCE(status,'')='deleted' AND path IN (${ph2})`).get(...topPaths).c
+          const retired = db2.prepare(`SELECT COUNT(*) c FROM cards WHERE COALESCE(change_state,'') IN ('historical','discarded') AND COALESCE(status,'') != 'deleted' AND path IN (${ph2})`).get(...topPaths).c
           db2.close()
-          if (del > 0) archivedHint = `另有 ${del} 张已归档卡本该进前 ${limit}（结论已不再成立），查历史加 include_deleted: true`
+          const hints = []
+          if (del > 0) hints.push(`${del} 张已归档卡（status: deleted）`)
+          if (retired > 0) hints.push(`${retired} 张已历史化/放弃卡（historical/discarded）`)
+          if (hints.length) archivedHint = `另有 ${hints.join('、')}本该进前 ${limit}，默认未返回（不再作为当前依据）；查历史加 include_deleted: true`
         }
       } catch { /* 提示失败不影响结果 */ }
     }

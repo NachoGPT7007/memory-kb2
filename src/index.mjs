@@ -114,7 +114,9 @@ const TOKENIZER = process.env.MEM_TOKENIZER || 'regex'
 // 为什么不能只靠「缺列就重建」（2026-11-21 之前的做法）：
 //   改 MEM_TOKENIZER 后列一个不缺，但 postings 的 token 语义已经变了。
 //   旧代码会安静地继续用这份索引检索，命中率掉多少没人知道。
-export const SCHEMA_ID = 'cards/atoms/postings/v2'  // v2: atoms 加 fact_key（槽位替换的准备字段）
+// v2: atoms 加 fact_key（槽位替换的准备字段）
+// v3: cards 加 change_state/replaced_by —— 检索层识别卡片状态（历史/放弃的卡不再默认召回）
+export const SCHEMA_ID = 'cards/atoms/postings/v3'
 
 /** 当前代码期望的写入设置。比对基准，也是 build() 落盘的内容。 */
 export function writeSettings() {
@@ -220,6 +222,11 @@ function parseCardFile(text) {
     title: scalar('title') || scalar('card'),
     kind: scalar('kind'),
     status: scalar('status') || 'pending',
+    // 卡片状态字段：只做结构化读取，语义判断留给检索/展示层。
+    // change_state: current|modified|transformed|discarded|historical（空 = 尚未标注）
+    // replaced_by: 被哪张新卡取代（相对路径或卡号，按卡面原样保存）
+    changeState: scalar('change_state'),
+    replacedBy: scalar('replaced_by'),
     submittedBy: scalar('submittedBy'),
     tags,
     scope,
@@ -253,7 +260,7 @@ function indexCardInto(stmts, rel, text, card, mtimeMs) {
   const inactiveTexts = new Set(card.atoms.filter((a) => a.active === false && a.text).map((a) => norm(a.text)))
     const cid = crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12)
     counters.cid = cid
-    insCard.run(cid, rel, card.title, card.kind, card.status, mtimeMs, (card.scope || []).join(','))
+    insCard.run(cid, rel, card.title, card.kind, card.status, mtimeMs, (card.scope || []).join(','), card.changeState || '', card.replacedBy || '')
     counters.cards++
     // 标题原子：标题是人/模型都认可的概括，单列一条保证可检索
     {
@@ -386,7 +393,8 @@ async function rebuildTables(db, files) {
     DROP TABLE IF EXISTS atoms;
     DROP TABLE IF EXISTS cards;
     DROP TABLE IF EXISTS meta;
-    CREATE TABLE cards (id TEXT PRIMARY KEY, path TEXT, title TEXT, kind TEXT, status TEXT, mtime INTEGER, scope TEXT);
+    CREATE TABLE cards (id TEXT PRIMARY KEY, path TEXT, title TEXT, kind TEXT, status TEXT, mtime INTEGER, scope TEXT,
+                        change_state TEXT, replaced_by TEXT);
     CREATE TABLE atoms (id TEXT PRIMARY KEY, card_id TEXT, text TEXT, nature TEXT, subject TEXT,
                         active INTEGER, evidence TEXT, conf REAL, len INTEGER, fact_key TEXT);
     CREATE TABLE postings (token TEXT, atom_id TEXT, tf INTEGER, PRIMARY KEY (token, atom_id));
@@ -394,7 +402,7 @@ async function rebuildTables(db, files) {
     CREATE INDEX idx_postings_token ON postings(token);
     CREATE INDEX idx_atoms_card ON atoms(card_id);
   `)
-  const insCard = db.prepare('INSERT OR REPLACE INTO cards (id,path,title,kind,status,mtime,scope) VALUES (?,?,?,?,?,?,?)')
+  const insCard = db.prepare('INSERT OR REPLACE INTO cards (id,path,title,kind,status,mtime,scope,change_state,replaced_by) VALUES (?,?,?,?,?,?,?,?,?)')
   const insAtom = db.prepare('INSERT OR REPLACE INTO atoms VALUES (?,?,?,?,?,?,?,?,?,?)')
   const insPost = db.prepare('INSERT OR REPLACE INTO postings VALUES (?,?,?)')
   const insTag = db.prepare('INSERT OR REPLACE INTO atom_tags VALUES (?,?)')
@@ -466,7 +474,7 @@ export async function sync({ force = false, dryRun = false } = {}) {
   // 直接崩掉整个定时同步。这里先校验一次，不匹配就退回全量重建，而不是失败。
   try {
     const cols = new Set(db.prepare('PRAGMA table_info(cards)').all().map((r) => r.name))
-    const need = ['id', 'path', 'title', 'kind', 'status', 'mtime', 'scope']
+    const need = ['id', 'path', 'title', 'kind', 'status', 'mtime', 'scope', 'change_state', 'replaced_by']
     const miss = need.filter((c) => !cols.has(c))
     if (miss.length) {
       db.close()
@@ -557,7 +565,7 @@ export async function sync({ force = false, dryRun = false } = {}) {
     }
   }
 
-  const insCard = db.prepare('INSERT OR REPLACE INTO cards (id,path,title,kind,status,mtime,scope) VALUES (?,?,?,?,?,?,?)')
+  const insCard = db.prepare('INSERT OR REPLACE INTO cards (id,path,title,kind,status,mtime,scope,change_state,replaced_by) VALUES (?,?,?,?,?,?,?,?,?)')
   const insAtom = db.prepare('INSERT OR REPLACE INTO atoms VALUES (?,?,?,?,?,?,?,?,?,?)')
   const insPost = db.prepare('INSERT OR REPLACE INTO postings VALUES (?,?,?)')
   const insTag = db.prepare('INSERT OR REPLACE INTO atom_tags VALUES (?,?)')
@@ -641,10 +649,14 @@ export function countCards({ includeDeleted = true } = {}) {
 
 // 仅展开最终返回的卡片。json_each 对空列表同样有效，也不受 SQL 参数个数限制。
 function cardMetadata(db, ids) {
-  const rows = db.prepare('SELECT id, path, title, kind FROM cards WHERE id IN (SELECT value FROM json_each(?))')
+  const rows = db.prepare('SELECT id, path, title, kind, change_state, replaced_by FROM cards WHERE id IN (SELECT value FROM json_each(?))')
     .all(JSON.stringify(ids))
   return new Map(rows.map((row) => [row.id, row]))
 }
+
+// 卡片被历史化/放弃（非当前依据）时，默认不参与检索召回；查历史用 includeDeleted: true。
+// modified/transformed 仍可能部分有效，照常召回，由展示层标注状态提示核对适用范围。
+const RETIRED_STATES_SQL = "('historical','discarded')"
 
 export function query(q, { limit = 10, minScore = 0, includeDeleted = false, activeOnly = !includeDeleted, titleW = TITLE_W, k1 = K1, b = B, titlePrior = TITLE_PRIOR, scope = null, allowedCards = null } = {}) {
   const { db, avgdl, N } = openIndex()
@@ -663,7 +675,7 @@ export function query(q, { limit = 10, minScore = 0, includeDeleted = false, act
     FROM postings p JOIN atoms a ON a.id = p.atom_id
       LEFT JOIN cards c ON c.id = a.card_id
     WHERE p.token IN (${ph}) ${activeOnly ? 'AND a.active = 1' : ''}
-      ${includeDeleted ? '' : "AND COALESCE(c.status,'') != 'deleted'"}${scopeClause}${allowedClause}
+      ${includeDeleted ? '' : "AND COALESCE(c.status,'') != 'deleted' AND COALESCE(c.change_state,'') NOT IN " + RETIRED_STATES_SQL}${scopeClause}${allowedClause}
   `).all(...terms, ...scopeArgs, ...(allowed ? [JSON.stringify(allowed)] : []))
   const df = db.prepare(`SELECT token, COUNT(DISTINCT atom_id) df FROM postings WHERE token IN (${ph}) GROUP BY token`).all(...terms)
   const dfMap = new Map(df.map((r) => [r.token, r.df]))
@@ -773,7 +785,14 @@ export function query(q, { limit = 10, minScore = 0, includeDeleted = false, act
     .slice(0, limit)
   const meta = cardMetadata(db, top.map((c) => c.cardId))
   const ranked = top
-    .map((c) => ({ ...c, path: meta.get(c.cardId)?.path || '', title: meta.get(c.cardId)?.title || '', kind: meta.get(c.cardId)?.kind || '' }))
+    .map((c) => ({
+      ...c,
+      path: meta.get(c.cardId)?.path || '',
+      title: meta.get(c.cardId)?.title || '',
+      kind: meta.get(c.cardId)?.kind || '',
+      change_state: meta.get(c.cardId)?.change_state || '',
+      replaced_by: meta.get(c.cardId)?.replaced_by || '',
+    }))
   db.close()
   return { ranked, stats: { terms: terms.length, candidateAtoms: perAtom.size, N } }
 }
@@ -903,7 +922,7 @@ export function hybridQuery(q, { limit = 5, qvec = null, k = 60, weights = null,
       const allowedClause = allowed ? ' AND a.card_id IN (SELECT value FROM json_each(?))' : ''
       const rows = db.prepare(`
         SELECT a.id, a.card_id FROM atoms a JOIN cards c ON c.id = a.card_id
-        WHERE 1=1 ${includeDeleted ? '' : "AND a.active = 1 AND COALESCE(c.status,'') != 'deleted'"}${clause}${allowedClause}
+        WHERE 1=1 ${includeDeleted ? '' : "AND a.active = 1 AND COALESCE(c.status,'') != 'deleted' AND COALESCE(c.change_state,'') NOT IN " + RETIRED_STATES_SQL}${clause}${allowedClause}
       `).all(...args, ...(allowed ? [JSON.stringify(allowed)] : []))
       db.close()
       const atomCard = new Map(rows.map((r) => [r.id, r.card_id]))

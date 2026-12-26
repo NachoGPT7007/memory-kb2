@@ -36,7 +36,7 @@ kb2 将记忆分成两层：
 - **原子级索引**：标题、frontmatter atoms、答案型正文小节分别入库；没有匹配小节的卡片按段落兜底，`kind: code` 卡片则整卡入库。
 - **三档 Profile**：启动时根据语料统计量选择 `engineering` / `wiki` / `chat` 参数；能力仍在同一套引擎中，Profile 只负责调参。
 - **自适应候选池**：默认 `clamp(round(1.09 × √cards), 20, 80)`，也可用环境变量覆盖。
-- **归档与作用域**：默认排除 `status: deleted`；调用方可显式传入 `scope`，BM25 与向量两路都会过滤。
+- **归档、卡片状态与作用域**：默认排除 `status: deleted` 与 `change_state: historical/discarded` 的卡（后者仍可用 `include_deleted` 查历史）；`transformed` / `modified` 照常返回并在结果中标注状态；`replaced_by` 标注「已被取代」；调用方可显式传入 `scope`，BM25 与向量两路都会过滤。
 - **可选精排**：支持远端 rerank，默认是否开启由 Profile 与显式参数决定，不把重排成本强加给所有查询。
 
 ### Agent 工作流
@@ -158,7 +158,7 @@ flowchart TB
 
 | 工具 | 主要参数 | 用途 |
 |---|---|---|
-| `memory_search` | `query`、`limit`、`rerank`、`deep`、`include_deleted`、`scope` | 检索候选卡，返回分数、路径、日期、状态、命中结论和后续探索提示 |
+| `memory_search` | `query`、`limit`、`rerank`、`deep`、`include_deleted`、`scope` | 检索候选卡，返回分数、路径、日期、审核状态、变更状态（`change_state`）与 `replaced_by` 标注、命中结论和后续探索提示；默认隐藏 `historical`/`discarded` |
 | `memory_map` | `dir`、`budget`、`include_deleted` | 按目录列出卡片标题、路径和日期；超出字符预算时明确截断 |
 | `memory_get` | `path` | 读取整张卡；限制路径必须位于 vault 内，并记录一次真实读取反馈 |
 | `memory_update` | `path`、`text`、`close_atom` | 追加带日期的修正记录，或将指定 atom 标记为失效 |
