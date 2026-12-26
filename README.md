@@ -294,6 +294,52 @@ memory-kb2 selfcheck
 
 `--serve` 会启动真实 MCP 往返并可能触发索引同步，**只对 vault 副本使用**；私有标注题集不随公开仓库提供，因此陌生环境不能复现全部历史准确率数字。
 
+### 6. 可选：会话结束自动沉淀（hook 入口）
+
+核心不监听任何会话，但提供通用 hook 入口：客户端在会话结束时把 payload 从 stdin 交给它，即可自动走同一条沉淀管线写卡（默认 `pending`，`source` 记录写卡来源）。
+
+```bash
+memory-kb2 hook <source>        # 或独立 bin：memory-kb2-hook <source>
+```
+
+stdin 是 JSON 对象，兼容以下字段：
+
+- `transcript_path`（Claude Code / Codex，JSONL 会话记录）或 `transcriptPath`（Antigravity）
+- 没有会话文件时退回文本字段：`text`、`last_assistant_message`、`prompt`、`context`、`lastUserInput`
+
+`<source>` 是写卡来源标签（如 `claude`、`antigravity`）。文本不足 120 字符或解析失败时静默跳过，退出码始终为 0，不会打断宿主。
+
+Claude Code（`~/.claude/settings.json`）示例：
+
+```json
+{
+  "hooks": {
+    "SessionEnd": [{
+      "matcher": "",
+      "hooks": [{
+        "type": "command",
+        "command": "MEM_VAULT=/absolute/path/to/vault memory-kb2 hook claude"
+      }]
+    }]
+  }
+}
+```
+
+Antigravity（`~/.gemini/config/hooks.json`，`Stop` 事件）示例：
+
+```json
+{
+  "memory-kb2": {
+    "Stop": [{
+      "type": "command",
+      "command": "MEM_VAULT=/absolute/path/to/vault memory-kb2 hook antigravity"
+    }]
+  }
+}
+```
+
+没有配置 LLM（`MEMORY_LLM_BASE_URL` / `MEMORY_LLM_KEY` / `MEMORY_LLM_MODEL`）时自动降级为原文卡；hook 只决定「什么时候写」，蒸馏与去重仍由核心的沉淀管线完成。宿主 hook 的 payload 格式随客户端版本变化，接入后可用 `MEM_HOOK_VERBOSE=1` 查看本次是写卡、追加还是跳过。
+
 ---
 
 ## Profiles
@@ -362,7 +408,7 @@ memory-kb2 selfcheck
 | 代码检索 | `kind: code` 已修复函数被切碎的问题，并在 RepoEval 打平 BM25 基线；但它仍不是源码索引器，也不能替代 grep / 代码专用 RAG |
 | 多用户服务 | 没有认证、权限模型和租户隔离；scope 只是过滤，不是安全边界 |
 | 高并发写入 | SQLite 索引采用整体重建，向量做增量补齐；不是多写者数据库 |
-| 自动监听与沉淀对话 | 本仓库提供检索、显式 `memory_update` 与显式 `memory_capture`；不会自动监听会话或采集聊天。调用时机由客户端 / 独立集成层决定 |
+| 自动监听与沉淀对话 | 本仓库提供检索、显式 `memory_update` / `memory_capture` 以及会话结束 hook 入口（`memory-kb2 hook <source>`）；核心自身不会监听会话或采集聊天，调用时机由客户端 / 独立集成层配置的 hook 决定 |
 | 服务端自主多跳推理 | 当前提供分步探索原语，但问题分解、多轮验证由调用方 Agent 完成 |
 | 图文与多模态 | 只索引文本 |
 
@@ -399,6 +445,7 @@ DSH 侧的 `dsh-memory-kb2` 是独立集成层，负责宿主装配、会话沉�
 
 - 混合检索、三档 Profile、自适应候选池、归档过滤与内容去重
 - `map / search / get / update / capture / stats` 六个默认 MCP 工具；可选只读 `memory_cases`
+- 会话结束自动沉淀 hook 入口：`memory-kb2 hook <source>` / `memory-kb2-hook <source>`
 - 显式 scope、可选别名扩展、法学正文词表注入
 - 查询向量缓存、索引版本感知的结果缓存
 - 弱匹配提示、同目录下一跳、真实读取反馈弱加成

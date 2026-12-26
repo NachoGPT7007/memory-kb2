@@ -104,6 +104,43 @@ async function main() {
       process.exit(r.status ?? 1)
     }
 
+    case 'capture': {
+      const { runStandaloneCapture } = await import(join(ROOT, 'src/capture/capture-run.js'))
+      const args = argv.slice(1)
+      let source = ''
+      const parts = []
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === '--source') { source = args[++i] || ''; continue }
+        parts.push(args[i])
+      }
+      let text = parts.join(' ').trim()
+      if (!text || text === '-') {
+        const chunks = []
+        for await (const c of process.stdin) chunks.push(typeof c === 'string' ? Buffer.from(c) : c)
+        text = Buffer.concat(chunks).toString('utf8')
+      }
+      if (!text.trim()) {
+        console.error('用法：memory-kb2 capture <text|-> [--source TAG]')
+        process.exit(2)
+      }
+      const r = await runStandaloneCapture(resolveVault(), text, { source: source || 'cli' })
+      console.log(JSON.stringify(r))
+      return
+    }
+
+    case 'hook': {
+      const { runHookFromStdin } = await import(join(ROOT, 'src/capture/hook.js'))
+      const agent = argv[1] || 'agent'
+      try {
+        const r = await runHookFromStdin(agent)
+        if (process.env.MEM_HOOK_VERBOSE === '1') console.error(JSON.stringify(r))
+      } catch (e) {
+        if (process.env.MEM_HOOK_VERBOSE === '1') console.error(String(e?.message || e))
+      }
+      process.exit(0)
+      return
+    }
+
     case 'serve': {
       await import(join(ROOT, 'src/server.mjs'))
       return
@@ -117,6 +154,8 @@ async function main() {
   memory-kb2 index [--full]             默认增量同步，--full 全量重建
   memory-kb2 search "查询内容"            命令行检索
   memory-kb2 stats                      库规模与索引状态
+  memory-kb2 capture <text|-> [--source TAG]  显式沉淀一段文本/对话（默认待审核）
+  memory-kb2 hook <source>              从 stdin 读取 hook payload 并自动沉淀（供会话结束 hook 调用）
   memory-kb2 selfcheck [--serve]        本体体检（--serve 含 MCP 往返，只对副本用）
   memory-kb2 serve                      MCP stdio 服务
 
