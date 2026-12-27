@@ -9,6 +9,7 @@
 // 本文件不依赖 DSH 运行时，可单独单测。
 
 import { promises as fs } from 'node:fs'
+import { visibility, retired } from '../validity.mjs'
 import { DEDUP_THRESHOLD } from './constants.js'
 import crypto from 'node:crypto'
 import path from 'node:path'
@@ -509,16 +510,29 @@ export async function search(root, query, { limit = 30, minScore = 0, semantic =
     } catch {
       continue
     }
-    const haystack = `${card.path}\n${card.title}\n${text}`.toLowerCase()
+    // Cached list entries may predate a withdrawal. Score and display only
+    // the fresh, approved projection, never the raw YAML or cached snippet.
+    const { meta, body } = parseCard(text)
+    const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] || ''
+    const state = /^change_state:[ \t]*["']?([\w-]+)/m.exec(fm)?.[1]
+    if (meta.status !== 'approved' || retired(state)) continue
+    const { atoms, contains, cleanBody } = visibility(fm)
+    const title = contains(meta.title) ? '' : meta.title
+    const tags = meta.tags.filter(t => !contains(t))
+    const facts = atoms.filter(a => a.active !== false && a.text).map(a => a.text)
+    const visible = [cleanBody(body), ...facts].join('\n').trim()
+    const note = ['modified', 'transformed'].includes(state) ? '[' + state + '] ' : ''
+    const summary = (note + visible).slice(0, 200)
+    const haystack = [card.path, title, ...tags, visible].join('\n').toLowerCase()
     let score = 0
     if (haystack.includes(q.toLowerCase())) score = 3
     for (const term of wanted) {
       if (haystack.includes(term.toLowerCase())) score += 1
     }
     // 本地语义加分：Jaccard bigram 相似度（无 embedding 依赖），覆盖「同义改写/片段命中」
-    if (semantic) score += Math.round(textSimilarity(q, `${card.title} ${card.summary}`) * 6)
+    if (semantic) score += Math.round(textSimilarity(q, `${title} ${summary}`) * 6)
     if (score > 0 && score >= minScore) {
-      out.push({ ...card, score })
+      out.push({ ...card, title, tags, summary, score })
     }
   }
   // 反馈反哺排序：对该查询「有用」的卡加分、「无关」的减分；query 与本次有词交集即生效。

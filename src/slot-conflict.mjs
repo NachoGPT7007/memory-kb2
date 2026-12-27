@@ -1,3 +1,4 @@
+import { RETIRED_STATES_SQL } from './validity.mjs'
 import { scopeFilter } from './scope.mjs'
 
 // 同槽位（fact_key）冲突提示（2026-11-24）。
@@ -33,7 +34,7 @@ export function findSlotConflicts(db, entries, scope = null) {
   const rows = db.prepare(`
     SELECT a.fact_key, a.text, c.path, c.mtime
     FROM atoms a JOIN cards c ON c.id = a.card_id
-    WHERE a.fact_key IN (${ph}) AND a.active = 1 AND COALESCE(c.status, '') != 'deleted'${clause}
+    WHERE a.fact_key IN (${ph}) AND a.active = 1 AND COALESCE(c.status, '') != 'deleted' AND COALESCE(c.change_state,'') NOT IN ${RETIRED_STATES_SQL}${clause}
     ORDER BY c.mtime DESC
   `).all(...keys, ...args)
 

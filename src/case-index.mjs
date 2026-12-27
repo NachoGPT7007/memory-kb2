@@ -1,5 +1,6 @@
 // 案例投影：从卡片 frontmatter 的 kb2_case 派生 SQLite 事件/条件/步骤表。
 // 只在 MEM_CASES=1 时由 index.mjs 调用；Markdown 仍是唯一真源。
+import { RETIRED_STATES_SQL } from './validity.mjs'
 import { parseCaseCard } from './case-codec.mjs'
 
 export const caseTables = [
@@ -176,7 +177,9 @@ export function writeCaseProjection(db, records) {
 
 /** 读取当前修订的事件投影（可选按状态/有效性/组件过滤）。 */
 export function loadCaseEvents(db, { statuses = ['approved'], validity = 'active', component = null } = {}) {
-  const rows = db.prepare('SELECT * FROM case_events WHERE current = 1 ORDER BY event_id').all()
+  const rows = db.prepare(`SELECT e.* FROM case_events e JOIN cards c ON c.id=e.card_id
+    WHERE e.current = 1 AND COALESCE(c.change_state,'') NOT IN ${RETIRED_STATES_SQL}
+    ORDER BY e.event_id`).all()
   const allowedStatus = statuses ? new Set(statuses) : null
   const filtered = rows.filter((r) =>
     (!allowedStatus || allowedStatus.has(r.status)) &&

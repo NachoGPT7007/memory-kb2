@@ -143,7 +143,7 @@ try {
   const dense = idx.hybridQuery('absent', { ...opts, qvec: [1] }).ranked
   check('向量先过滤再截断，默认排除失效原子', dense.length === 1 && dense[0].title === 'target')
   check('候选仅有向量命中时仍返回依据', dense[0]?.hitAtoms[0]?.text === 'needle')
-  check('查历史可以取回失效原子', idx.hybridQuery('absent', { ...opts, qvec: [1], includeDeleted: true })
+  check('查历史不恢复失效原子', !idx.hybridQuery('absent', { ...opts, qvec: [1], includeDeleted: true })
     .ranked.some((hit) => hit.title === 'stale'))
   check('未命中时返回空列表', idx.hybridQuery('absent').ranked.length === 0)
 } catch (error) {

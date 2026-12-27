@@ -30,6 +30,7 @@ import os from 'node:os'
 import crypto from 'node:crypto'
 import { resolveVault, resolveDbPath, resolveStampPath, resolveIndexDir } from './paths.mjs'
 import { EMBED_MODEL, EMBED_DIM } from './constants.mjs'
+import { visibility, RETIRED_STATES_SQL, PARSER_VERSION } from './validity.mjs'
 import { contentSignature, writeSig, readSig } from './freshness.mjs'
 import { ensureCaseTables, writeCaseProjection, dropCaseTables } from './case-index.mjs'
 
@@ -126,7 +127,7 @@ export function writeSettings() {
     embedModel: EMBED_MODEL,
     embedDim: EMBED_DIM,
     formatVersion: 2,
-    parserVersion: 3, // CRLF 原子、更新记录、完整 scope 标签、失效同文与适用条件
+    parserVersion: PARSER_VERSION, // 同卡撤回覆盖正文嵌句、重复原子及后续原子块
     bodySections: BODY_SECTIONS_RAW,
     bodyMin: BODY_MIN,
     bodyMax: BODY_MAX,
@@ -198,28 +199,11 @@ function parseCardFile(text) {
   const scopeRaw = scalar('scope') || ''
   const scope = scopeRaw.replace(/^\[|\]$/g, '').split(',').map((t) => t.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean)
 
-  // 原子块：只认我们自己的字段名（见 memory-migrate-v2.mjs 的注释）
-  const atoms = []
-  const am = /^atoms:\r?\n([\s\S]*?)(?=^\S|$(?![\s\S]))/m.exec(fm)
-  if (am) {
-    let cur = null
-    for (const line of am[1].split(/\r?\n/)) {
-      const idM = /^ {2}- id:\s*(\S+)/.exec(line)
-      if (idM) { if (cur) atoms.push(cur); cur = { id: idM[1], labels: [] }; continue }
-      if (!cur) continue
-      const kv = /^ {4}([a-zA-Z_]+):\s*(.*)$/.exec(line)
-      if (!kv) continue
-      const [, k, vRaw] = kv
-      const v = vRaw.replace(/^"(.*)"$/s, '$1').replace(/\\"/g, '"')
-      if (k === 'labels') cur.labels = v.replace(/^\[|\]$/g, '').split(',').map((x) => x.trim()).filter(Boolean)
-      else if (k === 'active') cur.active = v !== 'false'
-      else if (k === 'conf') cur.conf = Number(v) || 0
-      else cur[k] = v
-    }
-    if (cur) atoms.push(cur)
-  }
+  const { atoms, contains } = visibility(fm)
+  const title = scalar('title') || scalar('card')
   return {
-    title: scalar('title') || scalar('card'),
+    title: contains(title) ? '' : title,
+    contains,
     kind: scalar('kind'),
     status: scalar('status') || 'pending',
     // 卡片状态字段：只做结构化读取，语义判断留给检索/展示层。
@@ -253,11 +237,6 @@ async function walk(dir, base = dir, acc = []) {
 function indexCardInto(stmts, rel, text, card, mtimeMs) {
   const { insCard, insAtom, insPost, insTag } = stmts
   const counters = { cards: 0, atoms: 0, posts: 0, cid: '' }
-  // 同一张卡里被判失效的原子，正文中同文的那一句也不能再作为有效依据返回。
-  // 只按「同一张卡 + 规范化后同文」绑定，不按全局文本删除：别的卡里独立事件
-  // 出现同一句话仍然有效（撤回必须覆盖全部派生文本，但不能抹掉另一事件）。
-  const norm = (s) => String(s || '').replace(/^\s*[-*]\s+/, '').replace(/\s+/g, ' ').trim().replace(/[。．.!！?？;；]+$/, '')
-  const inactiveTexts = new Set(card.atoms.filter((a) => a.active === false && a.text).map((a) => norm(a.text)))
     const cid = crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12)
     counters.cid = cid
     insCard.run(cid, rel, card.title, card.kind, card.status, mtimeMs, (card.scope || []).join(','), card.changeState || '', card.replacedBy || '')
@@ -267,7 +246,7 @@ function indexCardInto(stmts, rel, text, card, mtimeMs) {
       const tid = 't-' + cid
       const len = (card.title || '').length
       if (len) {
-        insAtom.run(tid, cid, card.title, 'title', 'card', card.status === 'deleted' ? 0 : 1, '', 1, len, null)
+        insAtom.run(tid, cid, card.title, 'title', 'card', 1, '', 1, len, null)
         counters.atoms++
         for (const [tok, tf] of tokenize(card.title)) { insPost.run(tok, tid, tf); counters.posts++ }
       }
@@ -304,7 +283,7 @@ function indexCardInto(stmts, rel, text, card, mtimeMs) {
         const seg = stripLinks(line.trim())
         if (!seg || (!inUpdate && (seg.length < BODY_MIN || seg.length > BODY_MAX))) continue
         const bid = 'b-' + crypto.createHash('sha1').update(rel + '|' + seg).digest('hex').slice(0, 10)
-        insAtom.run(bid, cid, seg, 'body', 'body', inactiveTexts.has(norm(seg)) ? 0 : 1, '', 0.6, seg.length, null)
+        insAtom.run(bid, cid, seg, 'body', 'body', card.contains(seg) ? 0 : 1, '', 0.6, seg.length, null)
         counters.atoms++
         if (!inUpdate) nBodyAtom++ // 普通卡追加更新后仍需走正文兜底
         for (const [tok, tf] of tokenize(seg)) { insPost.run(tok, bid, tf); counters.posts++ }
@@ -335,7 +314,7 @@ function indexCardInto(stmts, rel, text, card, mtimeMs) {
         const seg = stripLinks(para.replace(/^#{1,6}\s+.*$/gm, ' ').replace(/\s+/g, ' ').trim())
         if (seg.length < BODY_MIN || seg.length > maxLen) continue
         const bid = 'p-' + crypto.createHash('sha1').update(rel + '|' + seg).digest('hex').slice(0, 10)
-        insAtom.run(bid, cid, seg, 'body', 'body', inactiveTexts.has(norm(seg)) ? 0 : 1, '', 0.6, seg.length, null)
+        insAtom.run(bid, cid, seg, 'body', 'body', card.contains(seg) ? 0 : 1, '', 0.6, seg.length, null)
         counters.atoms++
         for (const [tok, tf] of tokenize(seg)) { insPost.run(tok, bid, tf); counters.posts++ }
       }
@@ -451,7 +430,7 @@ async function rebuildTables(db, files) {
  * @param {{force?:boolean, dryRun?:boolean}} opts
  * @returns {Promise<{added:number,updated:number,deleted:number,skipped:number,nCards:number,nAtoms:number,nPost:number,avg:number,ms:number}>}
  */
-export async function sync({ force = false, dryRun = false } = {}) {
+export async function sync({ force = false, dryRun = false, log = console.log } = {}) {
   const t0 = Date.now()
   const stat = { added: 0, updated: 0, deleted: 0, skipped: 0, nCards: 0, nAtoms: 0, nPost: 0, avg: 1, ms: 0 }
 
@@ -478,7 +457,7 @@ export async function sync({ force = false, dryRun = false } = {}) {
     const miss = need.filter((c) => !cols.has(c))
     if (miss.length) {
       db.close()
-      console.log(`[sync] schema 与当前代码不匹配（cards 缺列：${miss.join(', ')}），改为全量重建`)
+      log(`[sync] schema 与当前代码不匹配（cards 缺列：${miss.join(', ')}），改为全量重建`)
       const r = await build()
       return { ...stat, added: r.nCards, nCards: r.nCards, nAtoms: r.nAtoms, nPost: r.nPost, avg: r.avg, ms: Date.now() - t0, fullBuild: true, rebuiltReason: `schema-missing-columns: ${miss.join(',')}` }
     }
@@ -493,7 +472,7 @@ export async function sync({ force = false, dryRun = false } = {}) {
       const diff = diffWriteSettings(stored, desired)
       if (diff.length) {
         db.close()
-        console.log(`[sync] 写入设置与索引不一致（${diff.join('；')}）→ 索引必须重建`)
+        log(`[sync] 写入设置与索引不一致（${diff.join('；')}）→ 索引必须重建`)
         const r = await build()
         return { ...stat, added: r.nCards, nCards: r.nCards, nAtoms: r.nAtoms, nPost: r.nPost, avg: r.avg, ms: Date.now() - t0, fullBuild: true, rebuiltReason: `write-settings: ${diff.join('；')}` }
       }
@@ -502,7 +481,7 @@ export async function sync({ force = false, dryRun = false } = {}) {
       // 登记一次，之后任何变更都会被下次比对发现。此处不重建：列结构已通过上面的校验，
       // 而 tokenizer 的历史一致性无法验证——登记是能做到的最诚实的处理。
       db.prepare('INSERT OR REPLACE INTO meta VALUES (?,?)').run('write_settings', JSON.stringify(desired))
-      console.log('[sync] 索引缺少写入设置登记，已按当前代码设置回填（历史设置无法回溯）')
+      log('[sync] 索引缺少写入设置登记，已按当前代码设置回填（历史设置无法回溯）')
     }
   } catch (error) {
     if (db.isOpen !== false) db.close()
@@ -537,7 +516,7 @@ export async function sync({ force = false, dryRun = false } = {}) {
     db.close()
     // 无变化：索引没动，但签名可能还没写过（老索引 / 首次运行）。
     // 不补写的话检索侧会一直判 stale → 每 60 秒白拉一次 sync，且一直提示「索引落后」。
-    if (!(await readSig(VAULT))) await writeSig(VAULT, await contentSignature(VAULT))
+    await writeSig(VAULT, await contentSignature(VAULT))
     return { ...stat, nCards, nAtoms, nPost, avg, ms: Date.now() - t0 }
   }
 
@@ -642,7 +621,7 @@ export function countCards({ includeDeleted = true } = {}) {
   try {
     const sql = includeDeleted
       ? 'SELECT COUNT(*) c FROM cards'
-      : "SELECT COUNT(*) c FROM cards WHERE COALESCE(status,'') != 'deleted'"
+      : `SELECT COUNT(*) c FROM cards WHERE COALESCE(status,'') != 'deleted' AND COALESCE(change_state,'') NOT IN ${RETIRED_STATES_SQL}`
     return db.prepare(sql).get()?.c || 0
   } finally { db.close() }
 }
@@ -656,9 +635,9 @@ function cardMetadata(db, ids) {
 
 // 卡片被历史化/放弃（非当前依据）时，默认不参与检索召回；查历史用 includeDeleted: true。
 // modified/transformed 仍可能部分有效，照常召回，由展示层标注状态提示核对适用范围。
-const RETIRED_STATES_SQL = "('historical','discarded')"
 
-export function query(q, { limit = 10, minScore = 0, includeDeleted = false, activeOnly = !includeDeleted, titleW = TITLE_W, k1 = K1, b = B, titlePrior = TITLE_PRIOR, scope = null, allowedCards = null } = {}) {
+
+export function query(q, { limit = 10, minScore = 0, includeDeleted = false, titleW = TITLE_W, k1 = K1, b = B, titlePrior = TITLE_PRIOR, scope = null, allowedCards = null } = {}) {
   const { db, avgdl, N } = openIndex()
   const terms = [...tokenize(q).keys()]
   if (!terms.length) { db.close(); return { ranked: [], stats: { terms: 0 } } }
@@ -674,7 +653,7 @@ export function query(q, { limit = 10, minScore = 0, includeDeleted = false, act
     SELECT p.token, p.tf, p.atom_id, a.card_id, a.text, a.len, a.nature
     FROM postings p JOIN atoms a ON a.id = p.atom_id
       LEFT JOIN cards c ON c.id = a.card_id
-    WHERE p.token IN (${ph}) ${activeOnly ? 'AND a.active = 1' : ''}
+    WHERE p.token IN (${ph}) AND a.active = 1
       ${includeDeleted ? '' : "AND COALESCE(c.status,'') != 'deleted' AND COALESCE(c.change_state,'') NOT IN " + RETIRED_STATES_SQL}${scopeClause}${allowedClause}
   `).all(...terms, ...scopeArgs, ...(allowed ? [JSON.stringify(allowed)] : []))
   const df = db.prepare(`SELECT token, COUNT(DISTINCT atom_id) df FROM postings WHERE token IN (${ph}) GROUP BY token`).all(...terms)
@@ -922,7 +901,7 @@ export function hybridQuery(q, { limit = 5, qvec = null, k = 60, weights = null,
       const allowedClause = allowed ? ' AND a.card_id IN (SELECT value FROM json_each(?))' : ''
       const rows = db.prepare(`
         SELECT a.id, a.card_id FROM atoms a JOIN cards c ON c.id = a.card_id
-        WHERE 1=1 ${includeDeleted ? '' : "AND a.active = 1 AND COALESCE(c.status,'') != 'deleted' AND COALESCE(c.change_state,'') NOT IN " + RETIRED_STATES_SQL}${clause}${allowedClause}
+        WHERE a.active = 1 ${includeDeleted ? '' : "AND COALESCE(c.status,'') != 'deleted' AND COALESCE(c.change_state,'') NOT IN " + RETIRED_STATES_SQL}${clause}${allowedClause}
       `).all(...args, ...(allowed ? [JSON.stringify(allowed)] : []))
       db.close()
       const atomCard = new Map(rows.map((r) => [r.id, r.card_id]))
@@ -961,7 +940,7 @@ export function hybridQuery(q, { limit = 5, qvec = null, k = 60, weights = null,
   //    什么都没说，会让「仅标题匹配」的提示退化成标题复读。
   const allAtomRows = db.prepare(`
     SELECT id, card_id, text, nature, fact_key FROM atoms
-    WHERE card_id IN (SELECT value FROM json_each(?)) ${includeDeleted ? '' : 'AND active = 1'}
+    WHERE card_id IN (SELECT value FROM json_each(?)) AND active = 1
     ORDER BY rowid
   `).all(JSON.stringify(ids))
   const atomText = new Map(allAtomRows.filter((r) => r.nature !== 'title').map((r) => [r.card_id, r.text]))

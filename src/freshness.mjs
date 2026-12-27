@@ -17,6 +17,8 @@
 
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { PARSER_VERSION } from './validity.mjs'
+import { createHash } from 'node:crypto'
 
 /** 签名文件落点：放索引目录，与索引同生共死（索引删了签名也该重算）。 */
 export function sigPath(vault) {
@@ -30,30 +32,37 @@ const SKIP_DIRS = new Set(['.git', '.index', 'node_modules', '.backup'])
  * @returns {Promise<{count:number, maxMtimeNs:string, totalBytes:number}>}
  *   maxMtimeNs 用字符串存：纳秒级 bigint 直接 JSON 化会丢精度并抛 TypeError。
  */
-export async function contentSignature(vault, dir = vault, acc = { count: 0, maxMtimeNs: 0n, totalBytes: 0 }) {
+export async function contentSignature(vault) {
+  const acc = { count: 0, maxMtimeNs: 0n, totalBytes: 0 }
+  const hash = createHash('sha256')
+  await scan(vault, acc, hash)
+  return { ...acc, maxMtimeNs: String(acc.maxMtimeNs), entries: hash.digest('hex'), parser: PARSER_VERSION }
+}
+
+// Detect even a same-size edit to an older file or an index built by a stale writer.
+async function scan(dir, acc, hash) {
   let entries
   try { entries = await fs.readdir(dir, { withFileTypes: true }) } catch { return acc }
-  for (const e of entries) {
+  for (const e of entries.sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
     const p = path.join(dir, e.name)
     if (e.isDirectory()) {
-      if (!SKIP_DIRS.has(e.name)) await contentSignature(vault, p, acc)
+      if (!SKIP_DIRS.has(e.name)) await scan(p, acc, hash)
     } else if (e.name.endsWith('.md')) {
       try {
         const st = await fs.stat(p, { bigint: true })
+        hash.update(JSON.stringify([p, String(st.mtimeNs), String(st.size)]))
         acc.count += 1
         acc.totalBytes += Number(st.size)
         if (st.mtimeNs > acc.maxMtimeNs) acc.maxMtimeNs = st.mtimeNs
       } catch { /* 读不到就当不存在，与 walk 的容错一致 */ }
     }
   }
-  acc.maxMtimeNs = String(acc.maxMtimeNs)
-  return acc
 }
 
 /** 两份签名是否相同。字符串化比较，避免 bigint 结构差异。 */
 export function sigEquals(a, b) {
   if (!a || !b) return false
-  return String(a.maxMtimeNs) === String(b.maxMtimeNs) &&
+  return a.parser === b.parser && a.entries === b.entries && String(a.maxMtimeNs) === String(b.maxMtimeNs) &&
     Number(a.count) === Number(b.count) &&
     Number(a.totalBytes) === Number(b.totalBytes)
 }
@@ -76,7 +85,7 @@ export async function writeSig(vault, sig) {
   const file = sigPath(vault)
   try {
     await fs.mkdir(path.dirname(file), { recursive: true })
-    const tmp = `${file}.tmp`
+    const tmp = `${file}.${process.pid}.tmp`
     await fs.writeFile(tmp, JSON.stringify(sig), 'utf8')
     await fs.rename(tmp, file)
     return true

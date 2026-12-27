@@ -28,6 +28,18 @@ try {
     '## 更新记录', '- 2026-12-17：newprobe 原判断已撤回。', '',
   ].join('\n')
   await fs.writeFile(path.join(dir, 'demo.md'), probe)
+  // 撤回的原子可能被重复抽取，正文也可能在原句外包裹说明或行内样式。
+  await fs.writeFile(path.join(dir, 'wrapped.md'), [
+    '---', 'title: wrapped demo', 'status: approved', 'atoms:',
+    '  - id: wrap1', '    text: embeddedprobe 旧诊断是缓存损坏引起页面卡顿。', '    active: false',
+    '  - id: wrap2', '    text: boldprobe 旧诊断是渲染器故障引起窗口冻结。', '    active: false',
+    '  - id: wrap3', '    text: duplicateprobe 旧诊断是磁盘损坏。', '    active: false',
+    '  - id: wrap4', '    text: duplicateprobe 旧诊断是磁盘损坏。', '    active: true',
+    '  - id: wrap5', '    text: retainedprobe 独立检查仍然有效。', '    active: true',
+    '---', '## 结论',
+    '- 第一轮现场记录：embeddedprobe 旧诊断是缓存损坏引起页面卡顿。附上当时的采样数据。',
+    '- 第二轮现场记录：boldprobe 旧诊断是**渲染器故障**引起窗口冻结。附上当时的采样数据。', '',
+  ].join('\n'))
   // 另一张卡里的独立事件同句：不能被 demo 的撤回一起抹掉
   await fs.writeFile(path.join(dir, 'independent.md'), [
     '---', 'title: independent event', 'status: approved', 'scope: [domain:engineering]',
@@ -69,19 +81,48 @@ try {
   const demoId = rows.find((r) => r.text.includes('conditionprobe'))?.card_id
   const demoInactive = rows.find((r) => r.text.startsWith('oldprobe') && r.card_id === demoId)
   assert.equal(demoInactive.active, 0, '同卡同文正文必须随失效原子失效')
-  const independentId = rows.find((r) => r.text.includes('conditionprobe'))?.card_id // noop
   const activeCopies = rows.filter((r) => r.text.startsWith('oldprobe') && r.active === 1)
   assert.equal(activeCopies.length, 1, '其他卡的独立同句事件必须保持有效')
   assert.equal(db.prepare("SELECT active FROM atoms WHERE id='c1'").get().active, 0)
   const crlfBody = rows.find((r) => r.text.includes('crlfprobe'))
   assert.equal(crlfBody?.active, 0, 'CRLF 下同文正文也必须失效')
   db.close()
+  for (const includeDeleted of [false, true]) {
+    const paths = (q) => idx.query(q, { includeDeleted }).ranked.map((r) => r.path)
+    for (const q of ['embeddedprobe', 'boldprobe', 'duplicateprobe']) {
+      assert.deepEqual(paths(q), [], `撤回内容不能复活：${q} includeDeleted=${includeDeleted}`)
+    }
+    assert.deepEqual(paths('retainedprobe'), ['03-Knowledge/wrapped.md'])
+    assert.deepEqual(paths('oldprobe'), ['03-Knowledge/independent.md'])
+  }
   assert.equal(idx.query('oldprobe').ranked.some((r) => r.path.includes('demo.md')), false)
   assert.equal(idx.query('oldprobe').ranked.some((r) => r.path.includes('independent.md')), true)
   assert.equal(idx.query('conditionprobe').ranked.some((r) => r.path.includes('demo.md')), true)
   assert.equal(idx.query('newprobe').ranked.some((r) => r.path.includes('demo.md')), true)
   assert.equal(idx.query('crlfupdate').ranked.some((r) => r.path.includes('crlf.md')), true)
 
+  // The legacy memory_recall endpoint reads Markdown and caches the card list.
+  const { search: legacy } = await import('../src/capture/store.js')
+  const legacyFile = path.join(dir, 'legacy.md')
+  const text = [
+    '---', 'title: legacy card', 'status: approved', 'atoms:',
+    '  - id: legacy1', '    text: legacyprobe old assertion', '    active: true',
+    '  - id: legacy2', '    text: goodlegacy current evidence', '    active: true',
+    '---', '## 结论', 'prefix legacyprobe **old** assertion suffix', 'goodlegacy current evidence',
+  ].join('\n')
+  await fs.writeFile(legacyFile, text)
+  assert.equal((await legacy(vault, 'legacyprobe')).length, 1)
+  const withdrawn = text.replace('active: true', 'active: false')
+  await fs.writeFile(legacyFile, withdrawn)
+  assert.equal((await legacy(vault, 'legacyprobe')).length, 0)
+  const current = await legacy(vault, 'goodlegacy', { semantic: true })
+  assert.equal(current.length, 1)
+  assert.doesNotMatch(current[0].summary, /legacyprobe/)
+  for (const state of ['historical', 'discarded']) {
+    await fs.writeFile(legacyFile, text.replace('status: approved', 'status: approved\nchange_state: ' + state))
+    assert.equal((await legacy(vault, 'goodlegacy')).length, 0)
+  }
+  await fs.unlink(legacyFile)
   // 真实 stdio 往返
   await client.connect(new StdioClientTransport({
     command: process.execPath,
@@ -91,14 +132,18 @@ try {
       MEM_VECTOR: '0', MEM_RERANK: '0',
     },
   }))
-  const search = async (query) => {
-    const ans = await client.callTool({ name: 'memory_search', arguments: { query, limit: 5 } })
+  const search = async (query, extra = {}) => {
+    const ans = await client.callTool({ name: 'memory_search', arguments: { query, limit: 5, ...extra } })
     assert.ok(!ans.isError)
     return ans.content[0].text
   }
   const oldText = await search('oldprobe')
   assert.doesNotMatch(oldText, /\n路径：03-Knowledge\/demo\.md/)
   assert.match(oldText, /\n路径：03-Knowledge\/independent\.md/)
+  assert.doesNotMatch(await search('oldprobe', { include_deleted: true }), /\n路径：03-Knowledge\/demo\.md/)
+  for (const q of ['embeddedprobe', 'boldprobe', 'duplicateprobe']) {
+    assert.doesNotMatch(await search(q, { include_deleted: true }), /\n路径：03-Knowledge\/wrapped\.md/)
+  }
   assert.match(await search('conditionprobe'), /conditionprobe 仅适用于早期测试环境/)
   assert.match(await search('newprobe'), /newprobe 原判断已撤回/)
   const titleText = await search('titleprobe')

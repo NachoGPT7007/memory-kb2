@@ -23,6 +23,7 @@ import crypto from 'node:crypto'
 import * as api from './embed-api.mjs'
 import { resolveVault, resolveDbPath } from './paths.mjs'
 import { WEAK_COS } from './constants.mjs'
+import { visibility, retired, RETIRED_STATES_SQL } from './validity.mjs'
 import { contentSignature, sigEquals, readSig } from './freshness.mjs'
 import { scopeFilter } from './scope.mjs'
 import { findSlotConflicts } from './slot-conflict.mjs'
@@ -294,7 +295,9 @@ async function rerankAll(q, docs) {
 async function summaryOf(relPath) {
   try {
     const t = await fsp.readFile(path.join(VAULT, relPath), 'utf8')
-    const body = t.split(/^---$/m).slice(2).join('')
+    const fm = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(t)
+    if (!fm) return ''
+    const body = visibility(fm[1]).cleanBody(t.slice(fm[0].length))
       .replace(/^#{1,6}.*$/gm, '').replace(/```[\s\S]*?```/g, '')
     return body.replace(/\s+/g, ' ').trim().slice(0, 200)
   } catch { return '' }
@@ -339,7 +342,7 @@ async function ensureFresh() {
     if (!syncPromise) {
       syncPromise = (async () => {
         try {
-          await idx.sync()
+          await idx.sync({ log: console.error })
           resultCache.clear()
         } catch { /* 同步失败时下一轮仍会判定 stale，不把旧结论当新鲜结果 */ }
         finally { syncPromise = null }
@@ -458,7 +461,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           limit: { type: 'number', description: '返回条数，默认 5，最大 20' },
           rerank: { type: 'boolean', description: '是否精排（默认 false：工程库实测 90% vs 92% 打平，但每次多 120–200ms；只在需要语义泛化时显式置 true）' },
           deep: { type: 'boolean', description: '深挖档：候选与重排扩到更深（默认按库规模自适应，571 卡→26 / 5413 卡→80，封顶 80），单次成本更高' },
-          include_deleted: { type: 'boolean', description: '是否包含已归档（status: deleted）或已历史化/放弃（change_state: historical/discarded）的卡：默认 false（它们不再作为当前依据）；查历史决策时置 true' },
+          include_deleted: { type: 'boolean', description: '是否包含已归档（status: deleted）或已历史化/放弃（change_state: historical/discarded）的卡，始终排除停用原子：默认 false（它们不再作为当前依据）；查历史决策时置 true' },
           scope: {
             type: 'array', items: { type: 'string' },
             description: '按 scope 收窄，如 ["domain:code"]。卡片 frontmatter 的 scope 字段命中任一即保留；不传则完全不过滤（默认行为不变）',
@@ -506,7 +509,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           dir: { type: 'string', description: '只看某个顶层目录，如 02-Projects（可选）' },
           budget: { type: 'number', description: '返回文本的字符预算，默认 8000（约 5k token），上限 40000' },
-          include_deleted: { type: 'boolean', description: '是否包含已归档卡，默认否' },
+          include_deleted: { type: 'boolean', description: '是否包含归档、历史及放弃卡，默认否' },
         },
       },
     },
@@ -563,16 +566,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 
   if (name === 'memory_map') {
+    const fresh = await ensureFresh()
+    if (fresh.stale) return { isError: true, content: [{type:'text', text:'卡库同步未完成，暂停返回旧地图'}] }
     const dir = String(args.dir || '').trim().replace(/^\/+|\/+$/g, '')
     const budget = Math.min(Math.max(Number(args.budget) || 8000, 1000), 40000)
     const includeDeleted = args.include_deleted === true
     const db = new DatabaseSync(DB, { readOnly: true })
     const rows = db.prepare(
-      `SELECT path, title, COALESCE(status,'') AS status, mtime FROM cards
+      `SELECT path, title, COALESCE(status,'') AS status, change_state, mtime FROM cards
        ${dir ? 'WHERE path LIKE ?' : ''} ORDER BY path`,
     ).all(...(dir ? [dir + '/%'] : []))
     db.close()
-    const kept = rows.filter((r) => includeDeleted || String(r.status) !== 'deleted')
+    const kept = rows.filter(r => includeDeleted || (r.status !== 'deleted' && !retired(r.change_state)))
     const byDir = new Map()
     for (const r of kept) {
       const top = String(r.path || '').split('/')[0] || '(root)'
@@ -587,7 +592,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       out += head; used += head.length
       for (const r of list.sort((a, b) => (b.mtime || 0) - (a.mtime || 0))) {
         const day = r.mtime ? new Date(r.mtime).toISOString().slice(0, 10) : ''
-        const line = `- ${r.title} ｜ ${r.path}${day ? ` ｜ ${day}` : ''}\n`
+        const line = `- ${r.title}${retired(r.change_state) ? ' [' + r.change_state + ']' : ''} ｜ ${r.path}${day ? ` ｜ ${day}` : ''}\n`
         if (used + line.length > budget) { dropped++; continue }
         out += line; used += line.length; shown++
       }
@@ -842,6 +847,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
     const t0 = Date.now()
     const fresh = await ensureFresh()
+    if (fresh.stale) return { isError: true, content: [{type:'text', text:'卡库同步未完成，暂停返回旧检索结果'}] }
     // 索引版本：重建索引会让 built_at 变，旧缓存条目自然失效
     let idxVersion = ''
     try {
@@ -1119,7 +1125,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const dbn = new DatabaseSync(DB, { readOnly: true })
         const { clause, args } = scopeFilter(dbn, scope)
         const rows = dbn.prepare(
-          `SELECT title, path FROM cards c WHERE instr(path, ?) = 1 AND COALESCE(status,'') != 'deleted'${clause}
+          `SELECT title, path FROM cards c WHERE instr(path, ?) = 1 AND COALESCE(status,'') != 'deleted' AND COALESCE(change_state,'') NOT IN ${RETIRED_STATES_SQL}${clause}
            AND EXISTS (SELECT 1 FROM atoms a WHERE a.card_id = c.id AND a.active = 1 AND a.nature != 'title')
            ORDER BY mtime DESC LIMIT 12`,
         ).all(topDir + '/', ...args)

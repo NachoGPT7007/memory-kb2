@@ -19,7 +19,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kb2-slot-'))
 const dbPath = path.join(tmp, 'memory.sqlite')
 const db = new DatabaseSync(dbPath)
 db.exec(`
-  CREATE TABLE cards (id TEXT PRIMARY KEY, path TEXT, title TEXT, kind TEXT, status TEXT, mtime INTEGER, scope TEXT);
+  CREATE TABLE cards (id TEXT PRIMARY KEY, path TEXT, title TEXT, kind TEXT, status TEXT, mtime INTEGER, scope TEXT, change_state TEXT);
   CREATE TABLE atoms (id TEXT, card_id TEXT, text TEXT, nature TEXT, subject TEXT, active INTEGER,
                       evidence TEXT, conf REAL, len INTEGER, fact_key TEXT);
 `)

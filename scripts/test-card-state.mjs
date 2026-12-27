@@ -32,6 +32,9 @@ try {
   await fs.writeFile(path.join(dir, 'cur.md'), card('当前卡', 'current', '', [['c1', 'curprobe 当前有效。']]))
   await fs.writeFile(path.join(dir, 'plain.md'), card('未标注卡', '', '', [['p1', 'plainprobe 尚未标注状态。']]))
   await fs.writeFile(path.join(dir, 'newer.md'), card('新方案卡', 'current', '', [['n1', 'newerprobe 新方案。']]))
+  // 固定历史卡在同目录候选前列，避免恰好掉出最近三张而假通过。
+  const recent = new Date(Date.now() + 10000)
+  for (const file of ['hist.md', 'disc.md']) await fs.utimes(path.join(dir, file), recent, recent)
 
   process.env.MEM_VAULT = vault
   delete process.env.MEM_INDEX
@@ -82,7 +85,20 @@ try {
   assert.match(transText, /变更状态：transformed（前提变化，核对适用条件）/)
   assert.match(transText, /已被取代：03-Knowledge\/newer\.md/)
   assert.match(await search('modprobe'), /变更状态：modified（直接变更，核对现状）/)
-  assert.match(await search('curprobe'), /路径：03-Knowledge\/cur\.md/)
+  const current = await search('curprobe')
+  assert.match(current, /路径：03-Knowledge\/cur\.md/)
+  assert.doesNotMatch(current, /历史卡|已放弃方案卡|03-Knowledge\/(?:hist|disc)\.md/, '同目录提示不得泄漏退役卡')
+  const map = async (include_deleted) => {
+    const ans = await client.callTool({ name: 'memory_map', arguments: { dir: '03-Knowledge', include_deleted } })
+    assert.ok(!ans.isError)
+    return ans.content[0].text
+  }
+  const visible = await map(false)
+  assert.match(visible, /当前卡/)
+  assert.doesNotMatch(visible, /历史卡|已放弃方案卡|03-Knowledge\/(?:hist|disc)\.md/)
+  const history = await map(true)
+  assert.match(history, /历史卡/)
+  assert.match(history, /已放弃方案卡/)
   console.log('PASS  卡片状态接入检索（historical/discarded 隐藏、state/replaced_by 标注）')
 } finally {
   await client.close().catch(() => {})
